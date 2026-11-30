@@ -1,5 +1,5 @@
 @echo off
-rem Met a jour GitHub (JOM52/airsens) : commit local, pull (fusion), push (double-clic)
+rem Met a jour GitHub (JOM52/logger) : commit local, pull (fusion), push (double-clic)
 chcp 65001 > nul
 cd /d "%~dp0"
 
