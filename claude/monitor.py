@@ -7,6 +7,7 @@ written by Joseph Metrailler
 2019-2020
 to display and graph our house temperatures
 
+02.12.2026 version 0.23 : menu Sensors -> liste des DS18B20 détectés avec leur désignation (table tsensor)
 30.11.2026 version 0.22 : courbe sous la souris reconnue aussi en zoom (interpolation)
 30.11.2026 version 0.21 : plus de ping(reconnect=True) (obsolète dans PyMySQL)
 30.11.2026 version 0.20 : graphique et textes adaptés dynamiquement à la taille de la fenêtre
@@ -25,6 +26,9 @@ import tkinter as tk
 import tkinter.font as tkfont
 from tkinter import *
 from tkinter import messagebox
+from tkinter import ttk
+import re
+from pathlib import Path
 
 from datetime import datetime, timedelta
 from math import *
@@ -102,6 +106,24 @@ class Mysql:
     def get_temp_to_complete_graph(self, last_id):
         return self._query(f"SELECT {self.COLS} FROM tlog WHERE id > %s ORDER BY id", (last_id,), retries=None)
 
+    def get_ds18b20_sensors(self):
+        """Capteurs DS18B20 de tsensor : [(sensor_id, sensor_field, sensor_txt), ...]."""
+        return self._query("SELECT sensor_id, sensor_field, sensor_txt FROM tsensor "
+                           "WHERE sensor_type='ds18b20' ORDER BY sensor_no")
+
+    def get_last_values(self, fields):
+        """Dernière mesure de tlog pour les champs donnés -> (time_stamp, {champ: valeur})."""
+        fields = [f for f in fields if re.fullmatch(r"t\d{1,2}", f)]   # noms de colonnes sûrs
+        if not fields:
+            return None, {}
+        try:
+            row = self._query(f"SELECT time_stamp, {', '.join(fields)} FROM tlog ORDER BY id DESC LIMIT 1")
+        except Exception:
+            return None, {}
+        if not row:
+            return None, {}
+        return row[0][0], dict(zip(fields, row[0][1:]))
+
 
 class Main:
     
@@ -144,8 +166,8 @@ class Main:
 
         # version infos
         self.VERSION_NAME = "Monitor" 
-        self.VERSION_NO = "0.22" 
-        self.VERSION_DATE = "29.11.2026"
+        self.VERSION_NO = "0.23" 
+        self.VERSION_DATE = "02.12.2026"
         self.VERSION_DESCRIPTION = "All the functionalities are implemented, still some details to settle and all to test thoroughly"
         self.VERSION_STATUS = "beta"
         self.VERSION_AUTEUR = "Joseph metrailler"
@@ -646,6 +668,11 @@ class Main:
         databasemenu.add_radiobutton(label="192.168.1.143", font = self.FONT_MENU, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.143"))
         menubar.add_cascade(label="Data sce", font = self.FONT_MENU, menu=databasemenu)
         
+        # menu capteurs
+        sensormenu = Menu(menubar, tearoff=0)
+        sensormenu.add_command(label="DS18B20...", font = self.FONT_MENU, command=self.show_sensors)
+        menubar.add_cascade(label="Sensors", font = self.FONT_MENU, menu=sensormenu)
+
         # menu aide
         helpmenu = Menu(menubar, tearoff=0)
         helpmenu.add_command(label="Help", font = self.FONT_MENU, command=self.aide)
@@ -1981,10 +2008,91 @@ class Main:
             "• Bouton du milieu : supprimer les zooms et les curseurs",
             "• Clic à gauche / à droite du graphique : défiler d'une mesure",
             "",
-            "Menu Mesures : No Zoom, No cursors, Étiquette (nom de la courbe sous la souris)."]))
+            "Menu Mesures : No Zoom, No cursors, Étiquette (nom de la courbe sous la souris).",
+            "Menu Sensors : liste des capteurs DS18B20 détectés et leur désignation."]))
         
     def versions(self):
         pass
+
+    W1_DIR = Path("/sys/bus/w1/devices")
+    ERR = -333    # valeur enregistrée par le logger quand une mesure manque
+
+    def get_sensor_list(self):
+        """Construit la liste des capteurs DS18B20 à afficher.
+
+        - Moniteur sur le Pi (bus 1-wire local) : capteurs réellement présents sur le bus,
+          y compris ceux inconnus de tsensor.
+        - Moniteur sur le PC : pas d'accès au bus -> un capteur connu est considéré comme
+          détecté si sa dernière mesure dans tlog est valide (≠ -333).
+        Retourne (lignes, texte_source), lignes = [(id, champ, désignation, valeur, état), ...]
+        """
+        known = {sid: (field, txt) for sid, field, txt in self.mysql_logger.get_ds18b20_sensors() if sid}
+        ts, last = self.mysql_logger.get_last_values([f for f, _ in known.values()])
+
+        def val_txt(field):
+            v = last.get(field)
+            return "—" if v is None or v <= self.ERR else f"{v:.1f} °C"
+
+        rows = []
+        if self.W1_DIR.is_dir():
+            on_bus = sorted(d.name for d in self.W1_DIR.glob("28-*"))
+            for sid in on_bus:
+                if sid in known:
+                    field, txt = known[sid]
+                    rows.append((sid, field, txt, val_txt(field), "détecté"))
+                else:
+                    rows.append((sid, "", "(inconnu)", "—", "détecté, inconnu"))
+            for sid, (field, txt) in known.items():
+                if sid not in on_bus:
+                    rows.append((sid, field, txt, val_txt(field), "absent du bus"))
+            source = f"Bus 1-wire local ({len(on_bus)} capteurs détectés)"
+        else:
+            for sid, (field, txt) in known.items():
+                v = last.get(field)
+                ok = v is not None and v > self.ERR
+                rows.append((sid, field, txt, val_txt(field), "détecté" if ok else "pas de mesure"))
+            n_ok = sum(1 for r in rows if r[4] == "détecté")
+            source = (f"D'après la dernière mesure de tlog ({n_ok} capteurs détectés)\n"
+                      "Les capteurs inconnus de tsensor ne sont visibles que depuis le Pi.")
+        if ts is not None:
+            source += f"\nDernière mesure : {ts:%d.%m.%Y %H:%M:%S}"
+        return rows, source
+
+    def show_sensors(self):
+        win = tk.Toplevel(self.tk_root)
+        win.title("Capteurs DS18B20")
+        win.transient(self.tk_root)
+
+        lbl = tk.Label(win, justify="left", anchor="w", font=self.FONT_MENU)
+        lbl.pack(fill="x", padx=10, pady=(10, 5))
+
+        cols = ("id", "champ", "designation", "valeur", "etat")
+        heads = ("ID 1-wire", "Champ", "Désignation", "Dernière valeur", "État")
+        widths = (170, 60, 200, 120, 140)
+        style = ttk.Style(win)
+        style.configure("Sensors.Treeview", font=self.FONT_MENU, rowheight=self.FONT_MENU.metrics("linespace") + 6)
+        tree = ttk.Treeview(win, columns=cols, show="headings", style="Sensors.Treeview")
+        for c, h, w in zip(cols, heads, widths):
+            tree.heading(c, text=h)
+            tree.column(c, width=w, anchor="w")
+        tree.tag_configure("inconnu", foreground="dark orange")
+        tree.tag_configure("absent", foreground="red")
+        tree.pack(fill="both", expand=True, padx=10)
+
+        def fill():
+            tree.delete(*tree.get_children())
+            rows, source = self.get_sensor_list()
+            for r in rows:
+                tag = "inconnu" if "inconnu" in r[4] else ("absent" if r[4] != "détecté" else "")
+                tree.insert("", "end", values=r, tags=(tag,))
+            tree.configure(height=max(5, min(len(rows), 25)))
+            lbl.configure(text=source)
+
+        btns = tk.Frame(win)
+        btns.pack(pady=10)
+        tk.Button(btns, text="Rafraîchir", command=fill).pack(side="left", padx=5)
+        tk.Button(btns, text="Fermer", command=win.destroy).pack(side="left", padx=5)
+        fill()
 
     def kill_repetition_job(self):
         if self._job is not None:
