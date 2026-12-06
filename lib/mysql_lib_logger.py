@@ -70,8 +70,14 @@ class Mysql:
         VERSION_STATUS = "en développement "
         VERSION_AUTEUR = "josmet"
         
-        self.database_username = "pi"  # YOUR MYSQL USERNAME, USUALLY ROOT
-        self.database_password = "mablonde"  # YOUR MYSQL PASSWORD
+        # identifiants lus dans logger_config.ini (non versionné), comme logger.py et monitor.py
+        import configparser
+        from pathlib import Path
+        cfg = configparser.ConfigParser()
+        cfg.read([Path(__file__).resolve().parent.parent / "logger_config.ini",
+                  Path.home() / ".config" / "logger" / "logger_config.ini"], encoding="utf-8")
+        self.database_username = cfg.get("database", "user", fallback="pi")
+        self.database_password = cfg.get("database", "password", fallback="")
         self.database_name = "logger"  # YOUR DATABASE NAME
         self.host_name = "localhost"
         self.server_ip = ip_db_server

@@ -7,6 +7,12 @@ written by Joseph Metrailler
 2019-2020
 to display and graph our house temperatures
 
+06.12.2026 version 0.26 : identifiants de la base lus dans logger_config.ini (non versionné) ;
+                          un seul rafraîchissement programmé à la fois (plus de boucles en double) ;
+                          base inaccessible pendant le suivi -> la fenêtre ne se fige plus, nouvel essai à la passe suivante ;
+                          une erreur pendant un rafraîchissement n'arrête plus le suivi
+06.12.2026 version 0.25 : en mode All data, le zoom souris recharge les mesures de la période (détail complet jusqu'à 3 mois)
+06.12.2026 version 0.24 : menu X-axis -> "All data" affiche toute la période de la db (moyennes par intervalle)
 02.12.2026 version 0.23 : menu Sensors -> liste des DS18B20 détectés avec leur désignation (table tsensor)
 30.11.2026 version 0.22 : courbe sous la souris reconnue aussi en zoom (interpolation)
 30.11.2026 version 0.21 : plus de ping(reconnect=True) (obsolète dans PyMySQL)
@@ -18,7 +24,9 @@ to display and graph our house temperatures
 29.11.2026 version 0.15 : ne dépend plus de lib/mysql_lib_logger (classe Mysql intégrée ci-dessous),
                           bibliothèque standard + pymysql, requêtes paramétrées, connexion persistante
 """
+import configparser
 import socket
+import traceback
 from bisect import bisect_left, bisect_right
 import sys
 import time
@@ -39,13 +47,33 @@ import pymysql
 class Mysql:
     """Accès à la table tlog (remplace lib/mysql_lib_logger.py, mêmes méthodes, mêmes colonnes)."""
 
-    DB_USER = "pi"
-    DB_PASSWORD = "mablonde"   # idéalement à sortir dans un fichier de config non versionné
-    DB_NAME = "logger"
+    CONFIG_FILES = [Path(__file__).resolve().parent / "logger_config.ini",
+                    Path.home() / ".config" / "logger" / "logger_config.ini"]
+    _cfg = None
+
+    @classmethod
+    def config(cls):
+        """[database] host, user, password, name de logger_config.ini (voir logger_config.example.ini)."""
+        if cls._cfg is None:
+            cp = configparser.ConfigParser()
+            if not cp.read(cls.CONFIG_FILES, encoding="utf-8") or not cp.has_section("database"):
+                msg = ("Fichier de configuration introuvable ou incomplet :\n"
+                       + "\n".join(map(str, cls.CONFIG_FILES))
+                       + "\n\nCopier logger_config.example.ini en logger_config.ini et y mettre le mot de passe.")
+                print(msg)
+                messagebox.showerror("Configuration", msg)
+                sys.exit(1)
+            db = cp["database"]
+            cls._cfg = {"host": db.get("host", "192.168.1.165"), "user": db.get("user", "pi"),
+                        "password": db.get("password", ""), "name": db.get("name", "logger")}
+        return cls._cfg
+
     COLS = ("t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, "
             "s10, s11, s20, s21, time_stamp, id")
 
     def __init__(self, ip_db_server):
+        cfg = self.config()
+        self.DB_USER, self.DB_PASSWORD, self.DB_NAME = cfg["user"], cfg["password"], cfg["name"]
         self.server_ip = ip_db_server
         self.con = None
         try:
@@ -71,8 +99,8 @@ class Mysql:
         self.con = pymysql.connect(host=self._host(), user=self.DB_USER, password=self.DB_PASSWORD,
                                    database=self.DB_NAME, connect_timeout=10, autocommit=True)
 
-    def _query(self, sql, params=(), retries=3, delay=5):
-        """Exécute un SELECT ; retries=None -> réessaie indéfiniment (comme l'ancienne lib)."""
+    def _query(self, sql, params=(), retries=3, delay=5, fatal=True):
+        """Exécute un SELECT. Après retries échecs : arrêt du programme si fatal, sinon renvoie None."""
         attempt = 0
         while True:
             attempt += 1
@@ -86,6 +114,8 @@ class Mysql:
                 self.con = None
                 print(f"{datetime.now():%d-%m-%Y %H:%M:%S} -> problème de connexion à la db (essai {attempt}) : {e}")
                 if retries is not None and attempt >= retries:
+                    if not fatal:
+                        return None
                     messagebox.showerror("DB ERROR", f"{e}\n\nLe programme va s'arrêter")
                     sys.exit(1)
                 if attempt > 1:          # 1er échec (connexion coupée) : reconnexion immédiate
@@ -104,7 +134,54 @@ class Mysql:
                            (time_begin, time_end))
 
     def get_temp_to_complete_graph(self, last_id):
-        return self._query(f"SELECT {self.COLS} FROM tlog WHERE id > %s ORDER BY id", (last_id,), retries=None)
+        """Nouvelles mesures ; None si la base est inaccessible (sans bloquer la fenêtre : nouvel essai
+        à la passe suivante)."""
+        return self._query(f"SELECT {self.COLS} FROM tlog WHERE id > %s ORDER BY id", (last_id,),
+                           retries=2, fatal=False)
+
+    def get_time_range(self):
+        """Première et dernière date de mesure de tlog (selon time_stamp, pas selon l'id :
+        l'historique 2016-2017 importé après coup a des id plus grands que les mesures récentes)."""
+        return self._query("SELECT MIN(time_stamp), MAX(time_stamp) FROM tlog")[0]
+
+    def get_temp_between(self, time_begin, time_end):
+        """Toutes les mesures entre deux dates, triées par date (même format que get_all_temp_for_graph :
+        listes, -1 pour les états absents (NULL), id remplacé par le numéro de ligne)."""
+        rows = []
+        for i, r in enumerate(self._query(f"SELECT {self.COLS} FROM tlog WHERE time_stamp BETWEEN %s AND %s "
+                                          "ORDER BY time_stamp", (time_begin, time_end))):
+            t = [-333 if v is None else v for v in r[0:15]]
+            st = [-1 if v is None else v for v in r[15:19]]
+            rows.append(t + st + [r[19], i])
+        return rows
+
+    def get_all_temp_for_graph(self, nbre_points, time_begin=None, time_end=None):
+        """Toute la table tlog réduite à environ nbre_points lignes (une par intervalle de temps).
+        Températures = moyenne de l'intervalle (sans les -333), pompes = part du temps en marche (0..1),
+        PAC et chaudière on/off = arrondi de la moyenne (0 ou 1). Même ordre de colonnes que COLS ;
+        l'id renvoyé est remplacé par le numéro de ligne (les lignes sont triées par date).
+        Sans dates : toute la table. Renvoie (lignes, première date, dernière date)."""
+        if time_begin is None:
+            t_first, t_last = self.get_time_range()
+        else:
+            t_first, t_last = time_begin, time_end
+        if t_first is None:
+            return [], None, None
+        span = max((t_last - t_first).total_seconds(), 1)
+        bucket = max(60, int(span / max(nbre_points, 1)))   # secondes par point
+        temps = ", ".join(f"AVG(NULLIF(t{i}, -333)) + 0E0" for i in range(15))
+        sql = (f"SELECT {temps}, "
+               "AVG(NULLIF(s10, -1)) + 0E0, AVG(NULLIF(s11, -1)) + 0E0, "
+               "ROUND(AVG(NULLIF(s20, -1)) + 0E0), ROUND(AVG(NULLIF(s21, -1)) + 0E0), "
+               "MIN(time_stamp) AS ts "
+               "FROM tlog WHERE time_stamp BETWEEN %s AND %s "
+               "GROUP BY FLOOR(TIMESTAMPDIFF(SECOND, %s, time_stamp) / %s) ORDER BY ts")
+        rows = []
+        for i, r in enumerate(self._query(sql, (t_first, t_last, t_first, bucket))):
+            t = [-333 if v is None else float(v) for v in r[0:15]]
+            st = [-1 if v is None else float(v) for v in r[15:19]]
+            rows.append(t + st + [r[19], i])
+        return rows, t_first, t_last
 
     def get_ds18b20_sensors(self):
         """Capteurs DS18B20 de tsensor : [(sensor_id, sensor_field, sensor_txt), ...]."""
@@ -166,8 +243,8 @@ class Main:
 
         # version infos
         self.VERSION_NAME = "Monitor" 
-        self.VERSION_NO = "0.23" 
-        self.VERSION_DATE = "02.12.2026"
+        self.VERSION_NO = "0.26" 
+        self.VERSION_DATE = "06.12.2026"
         self.VERSION_DESCRIPTION = "All the functionalities are implemented, still some details to settle and all to test thoroughly"
         self.VERSION_STATUS = "beta"
         self.VERSION_AUTEUR = "Joseph metrailler"
@@ -205,7 +282,7 @@ class Main:
         self.tk_root.configure(background='grey95')
         
         
-        self.ip_db_server = "192.168.1.165"
+        self.ip_db_server = Mysql.config()["host"]
         self.mysql_logger = Mysql(self.ip_db_server)
 
         # initialisations
@@ -343,6 +420,8 @@ class Main:
         self.id_first_displayed_record = 0
         self.id_last_displayed_record = 0
         self.nbre_records_in_data_from_db = 0
+        # v0.24 : menu X-axis -> All data (toute la db, données moyennées, pas de mise à jour continue)
+        self.all_data_mode = False
         # axe des y curseurs
         self.mouse_events_y = [] # liste des dot lines utiles pendant la création
         self.mouse_cursors_y = [] # liste des dot lines horizontales placées
@@ -602,6 +681,8 @@ class Main:
         timemenu.add_radiobutton(label="1 month", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 7, command = lambda: self.change_days_on_display(30))
         timemenu.add_radiobutton(label="3 months", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 8, command = lambda: self.change_days_on_display(90))
         timemenu.add_radiobutton(label="1 year", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 9, command = lambda: self.change_days_on_display(365))
+        timemenu.add_separator()
+        timemenu.add_radiobutton(label="All data", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 10, command = self.show_all_data)
         menubar.add_cascade(label="X-axis", font = self.FONT_MENU, menu=timemenu)
         
         # menu courbes de température
@@ -726,6 +807,27 @@ class Main:
 #         self.cnv.update()
         self.cnv.update_idletasks()
         
+        # v0.24 : toute la période de la db, réduite à environ 1 point par pixel
+        if self.all_data_mode:
+            t_mes_start = datetime.now()
+            rows, t_first, t_last = self.mysql_logger.get_all_temp_for_graph(max(500, int(self.X_MAX - self.X_MIN)))
+            if len(rows) < 2:
+                messagebox.showinfo("All data", "Pas assez de données dans la base.")
+                self.all_data_mode = False
+                self.nbre_days_on_display.set(2)
+                self.refresh_data_and_display(1)
+                return
+            self.nbre_hours_on_graph = max((rows[-1][19] - t_first).total_seconds() / 3600, 1)
+            self.NBRE_DAYS_ON_GRAPH = self.nbre_hours_on_graph / 24
+            self.data_from_db = rows
+            self.id_first_displayed_record = self.id_first_fromdb_record = rows[0][20]
+            self.id_last_displayed_record = self.id_last_fromdb_record = rows[-1][20]
+            self.nbre_records_in_data_from_db = len(rows)
+            if self.debug:
+                print("Loaded all data", len(rows), "points", "{0:.3f}".format((datetime.now() - t_mes_start).total_seconds()), "s\n")
+            self.refresh_display()
+            return
+
         self.NBRE_DAYS_ON_GRAPH = nbre_days
         self.nbre_hours_on_graph = self.NBRE_DAYS_ON_GRAPH * 24
 #         print(self.NBRE_DAYS_ON_GRAPH, self.nbre_hours_on_graph)
@@ -786,6 +888,18 @@ class Main:
 
     # Rafraichissement des valeurs toutes les minutes (l'intevalle peut être égal ou supérieur à celui entre deux acquisitions)
     def refresh_display(self):
+        """v0.26 : annule d'abord le rafraîchissement déjà programmé (un seul à la fois), et reprogramme
+        le suivant même si une erreur survient pendant la passe."""
+        self.kill_repetition_job()
+        t_pause = self.t_pause
+        try:
+            t_pause = self._refresh_display_pass()
+        except Exception:
+            print(f"{datetime.now():%d-%m-%Y %H:%M:%S} -> erreur pendant le rafraîchissement :")
+            traceback.print_exc()
+        self._job = self.tk_root.after(t_pause, self.refresh_display)
+
+    def _refresh_display_pass(self):
         
         n_row = 0
         t_start = datetime.now() # par défault le graphique se termine à l'instant présent
@@ -1206,32 +1320,32 @@ class Main:
         
         # read the database for data's to append to the graph
         # but stop the changes in the daabase while zoom is active
-        if not self.zoom_active:
+        # (pas en mode All data : les points sont des moyennes, leurs id ne sont pas ceux de tlog)
+        if not self.zoom_active and not self.all_data_mode:
             
             # read the new(s) record(s) in the database
             self.read_data = self.mysql_logger.get_temp_to_complete_graph(self.id_last_fromdb_record) # id's bigger than self.id_last_fromdb_record
+            if self.read_data is None:
+                # v0.26 : base inaccessible -> on garde l'affichage, nouvel essai à la passe suivante
+                self.tk_root.title("".join(["Monitor passe ", str(self.n_passe), " - base de données inaccessible"]))
+                self.read_data = []
             n_row = len(self.read_data)
-            n_removed = 0
 
-            # remove the old(s) record(s) in the data_from_db list
-            while n_removed < n_row:
-                record_to_remove = self.data_from_db[0]
-                self.data_from_db.remove(record_to_remove)
-                n_removed += 1
-                
-            for row in self.read_data:
-                self.data_from_db.append(row)
-            
-            # adapt the id of the last records
-            self.id_last_fromdb_record = self.data_from_db[-1][20]
-            self.id_last_displayed_record = self.id_last_fromdb_record
+            if n_row:
+                # remove the old(s) record(s) in the data_from_db list, then append the new one(s)
+                del self.data_from_db[:n_row]
+                self.data_from_db.extend(self.read_data)
+
+                # adapt the id of the last records
+                self.id_last_fromdb_record = self.data_from_db[-1][20]
+                self.id_last_displayed_record = self.id_last_fromdb_record
             
             # les curseurs sont mémorisés par leur date : ils suivent seuls le défilement
 
         if self.debug:
             print("Pass", str(self.n_passe), "total time for this pass", "{0:.3f}".format((datetime.now() - t_start).total_seconds()),
                   "sec", "nouveaux enregistrements", str(n_row), "\n")
-        self._job = self.tk_root.after(t_pause, self.refresh_display)
+        return t_pause
 
     def set_x_scale_change(self):
         
@@ -1363,12 +1477,20 @@ class Main:
         
         # tuer la tache en cours
         self.kill_repetition_job()
+        self.all_data_mode = False
         
         # les curseurs verticaux sont gardés (mémorisés par leur date)
         self.n_passe -= 1
 
         # mettre à jour l'affichage
         self.refresh_data_and_display(nbre_days)
+
+    # v0.24 : fonction appelée par le menu 'timemenu' -> All data
+    def show_all_data(self):
+        self.kill_repetition_job()
+        self.all_data_mode = True
+        self.n_passe -= 1
+        self.refresh_data_and_display(self.NBRE_DAYS_ON_GRAPH)
 
 
     # affiche les curves sélectionnées par le menu 'curvesmenu'
@@ -1536,6 +1658,28 @@ class Main:
             return f"{h} h {m:02d}"
         return f"{m} min"
 
+    # v0.25 : mode All data -> mesures de la période zoomée lues dans la db
+    MAX_DAYS_FULL_DETAIL = 92   # au-delà : moyennes (~1 point par pixel) pour rester rapide
+
+    def load_detail(self, time_begin, time_end):
+        """Remplace data_from_db par les mesures entre time_begin et time_end : toutes les mesures
+        si la période fait au plus MAX_DAYS_FULL_DETAIL jours, sinon des moyennes plus fines qu'avant."""
+        self.cnv.create_text(int(self.cnv_w/2), int(self.cnv_h/2), font = self.FONT_TEXT, fill = self.FG_COLOR_WAIT,
+                             text = "... loading data ...", tags = "loading")
+        self.cnv.update_idletasks()
+        if (time_end - time_begin) <= timedelta(days=self.MAX_DAYS_FULL_DETAIL):
+            rows = self.mysql_logger.get_temp_between(time_begin, time_end)
+        else:
+            rows = self.mysql_logger.get_all_temp_for_graph(max(500, int(self.X_MAX - self.X_MIN)), time_begin, time_end)[0]
+        self.cnv.delete("loading")
+        if len(rows) < 2:
+            return False
+        self.data_from_db = rows
+        self.id_first_fromdb_record = rows[0][20]
+        self.id_last_fromdb_record = rows[-1][20]
+        self.nbre_records_in_data_from_db = len(rows)
+        return True
+
     def zoom_on_time(self, time_begin, time_end):
         """Affiche seulement les mesures entre time_begin et time_end (datetime). False si aucune mesure."""
         rows = [row for row in self.data_from_db if time_begin <= row[19] <= time_end]
@@ -1599,6 +1743,9 @@ class Main:
         t_begin = datetime.fromtimestamp(self.x_to_time(min(x0, x1))).replace(microsecond=0)
         t_end = datetime.fromtimestamp(self.x_to_time(max(x0, x1))).replace(microsecond=0)
         self.kill_repetition_job()
+        # v0.25 : en mode All data, recharger les mesures de la période depuis la db
+        if self.all_data_mode:
+            self.load_detail(t_begin, t_end)
         if not self.zoom_on_time(t_begin, t_end):
             self._job = self.tk_root.after(self.t_pause, self.refresh_display)
             return

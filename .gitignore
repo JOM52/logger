@@ -184,3 +184,9 @@ sql/
 *.sql.gz
 *.dump
 tlog_historique_*.sql
+
+# logger v1.0 : configuration locale (mot de passe) et fichiers de travail du logger
+logger_config.ini
+tlog_tampon.jsonl
+tsensor_cache.json
+tsensor_cache.tmp
