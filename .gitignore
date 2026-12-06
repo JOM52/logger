@@ -174,3 +174,13 @@ cython_debug/
 *_dump.sql.gz
 .ipynb_checkpoints/
 git-token.txt
+
+# Logs du projet
+log/
+logs/
+
+# Dumps et exports SQL (volumineux, ne pas synchroniser)
+sql/
+*.sql.gz
+*.dump
+tlog_historique_*.sql
