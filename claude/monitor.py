@@ -663,9 +663,10 @@ class Main:
         # menu database
         databasemenu = Menu(menubar, tearoff=0)
 #         databasemenu.add_radiobutton(label="192.168.1.108", font = self.FONT_MENU, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.108"))
-        databasemenu.add_radiobutton(label="192.168.1.109", font = self.FONT_MENU, variable = self.selected_ip,  command=lambda: self.select_database_ip("192.168.1.109"))
-        databasemenu.add_radiobutton(label="192.168.1.110", font = self.FONT_MENU, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.110"))
-        databasemenu.add_radiobutton(label="192.168.1.143", font = self.FONT_MENU, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.143"))
+#         databasemenu.add_radiobutton(label="192.168.1.109", font = self.FONT_MENU, variable = self.selected_ip,  command=lambda: self.select_database_ip("192.168.1.109"))
+#         databasemenu.add_radiobutton(label="192.168.1.110", font = self.FONT_MENU, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.110"))
+#         databasemenu.add_radiobutton(label="192.168.1.143", font = self.FONT_MENU, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.143"))
+        databasemenu.add_radiobutton(label="192.168.1.165", font = self.FONT_MENU, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.165"))
         menubar.add_cascade(label="Data sce", font = self.FONT_MENU, menu=databasemenu)
         
         # menu capteurs
