@@ -6,15 +6,124 @@ temp_monitor.py
 written by Joseph Metrailler
 2019-2020
 to display and graph our house temperatures
+
+02.12.2026 version 0.23 : menu Sensors -> liste des DS18B20 détectés avec leur désignation (table tsensor)
+30.11.2026 version 0.22 : courbe sous la souris reconnue aussi en zoom (interpolation)
+30.11.2026 version 0.21 : plus de ping(reconnect=True) (obsolète dans PyMySQL)
+30.11.2026 version 0.20 : graphique et textes adaptés dynamiquement à la taille de la fenêtre
+29.11.2026 version 0.19 : zoom souris (rectangle) et curseurs verticaux revus, aide
+29.11.2026 version 0.18 : menu Mesures -> Étiquette active/désactive le nom de la courbe
+29.11.2026 version 0.17 : nom de la courbe affiché sous le curseur de la souris
+29.11.2026 version 0.16 : courbes placées selon l'heure des mesures -> dates justes même avec des trous
+29.11.2026 version 0.15 : ne dépend plus de lib/mysql_lib_logger (classe Mysql intégrée ci-dessous),
+                          bibliothèque standard + pymysql, requêtes paramétrées, connexion persistante
 """
+import socket
+from bisect import bisect_left, bisect_right
+import sys
+import time
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import *
+from tkinter import messagebox
+from tkinter import ttk
+import re
+from pathlib import Path
 
 from datetime import datetime, timedelta
 from math import *
 
-from lib.mysql_lib_logger import Mysql
-# import pdb
+import pymysql
+
+
+class Mysql:
+    """Accès à la table tlog (remplace lib/mysql_lib_logger.py, mêmes méthodes, mêmes colonnes)."""
+
+    DB_USER = "pi"
+    DB_PASSWORD = "mablonde"   # idéalement à sortir dans un fichier de config non versionné
+    DB_NAME = "logger"
+    COLS = ("t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, "
+            "s10, s11, s20, s21, time_stamp, id")
+
+    def __init__(self, ip_db_server):
+        self.server_ip = ip_db_server
+        self.con = None
+        try:
+            self._connect()
+        except pymysql.MySQLError as e:
+            msg = f"Base de données {self.DB_NAME} sur {self.server_ip} inaccessible :\n{e}\n\nLe programme va s'arrêter"
+            print(msg)
+            messagebox.showerror("Mysql ERROR", msg)
+            sys.exit(1)
+
+    def _host(self):
+        """'localhost' si le moniteur tourne sur le Pi qui héberge MySQL."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((self.server_ip, 80))      # UDP : aucun paquet envoyé
+                local_ip = s.getsockname()[0]
+        except OSError:
+            return self.server_ip
+        return "localhost" if local_ip == self.server_ip else self.server_ip
+
+    def _connect(self):
+        # autocommit=True : sinon une connexion persistante ne voit pas les nouvelles mesures
+        self.con = pymysql.connect(host=self._host(), user=self.DB_USER, password=self.DB_PASSWORD,
+                                   database=self.DB_NAME, connect_timeout=10, autocommit=True)
+
+    def _query(self, sql, params=(), retries=3, delay=5):
+        """Exécute un SELECT ; retries=None -> réessaie indéfiniment (comme l'ancienne lib)."""
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                if self.con is None:
+                    self._connect()
+                with self.con.cursor() as cur:
+                    cur.execute(sql, params)
+                    return cur.fetchall()
+            except pymysql.MySQLError as e:
+                self.con = None
+                print(f"{datetime.now():%d-%m-%Y %H:%M:%S} -> problème de connexion à la db (essai {attempt}) : {e}")
+                if retries is not None and attempt >= retries:
+                    messagebox.showerror("DB ERROR", f"{e}\n\nLe programme va s'arrêter")
+                    sys.exit(1)
+                if attempt > 1:          # 1er échec (connexion coupée) : reconnexion immédiate
+                    time.sleep(delay)
+
+    def get_first_mesured_temperature(self):
+        return self._query("SELECT time_stamp, t12, t13, t14 FROM tlog ORDER BY id ASC LIMIT 1")[0]
+
+    def get_last_mesured_temperature(self):
+        return self._query("SELECT time_stamp, t12, t13, t14 FROM tlog ORDER BY id DESC LIMIT 1")[0]
+
+    def get_temp_for_graph(self, nbre_hours_on_graph):
+        time_end = self.get_last_mesured_temperature()[0]
+        time_begin = time_end - timedelta(hours=nbre_hours_on_graph)
+        return self._query(f"SELECT {self.COLS} FROM tlog WHERE time_stamp BETWEEN %s AND %s ORDER BY id",
+                           (time_begin, time_end))
+
+    def get_temp_to_complete_graph(self, last_id):
+        return self._query(f"SELECT {self.COLS} FROM tlog WHERE id > %s ORDER BY id", (last_id,), retries=None)
+
+    def get_ds18b20_sensors(self):
+        """Capteurs DS18B20 de tsensor : [(sensor_id, sensor_field, sensor_txt), ...]."""
+        return self._query("SELECT sensor_id, sensor_field, sensor_txt FROM tsensor "
+                           "WHERE sensor_type='ds18b20' ORDER BY sensor_no")
+
+    def get_last_values(self, fields):
+        """Dernière mesure de tlog pour les champs donnés -> (time_stamp, {champ: valeur})."""
+        fields = [f for f in fields if re.fullmatch(r"t\d{1,2}", f)]   # noms de colonnes sûrs
+        if not fields:
+            return None, {}
+        try:
+            row = self._query(f"SELECT time_stamp, {', '.join(fields)} FROM tlog ORDER BY id DESC LIMIT 1")
+        except Exception:
+            return None, {}
+        if not row:
+            return None, {}
+        return row[0][0], dict(zip(fields, row[0][1:]))
+
 
 class Main:
     
@@ -57,8 +166,8 @@ class Main:
 
         # version infos
         self.VERSION_NAME = "Monitor" 
-        self.VERSION_NO = "0.14" 
-        self.VERSION_DATE = "13.08.2020"
+        self.VERSION_NO = "0.23" 
+        self.VERSION_DATE = "02.12.2026"
         self.VERSION_DESCRIPTION = "All the functionalities are implemented, still some details to settle and all to test thoroughly"
         self.VERSION_STATUS = "beta"
         self.VERSION_AUTEUR = "Joseph metrailler"
@@ -156,9 +265,10 @@ class Main:
         # affichages des valeurs sur le curseur de la souris
         self.display_valeur_x = IntVar(self.tk_root)
         self.display_valeur_y = IntVar(self.tk_root)
+        self.display_valeur_nom = IntVar(self.tk_root)   # étiquette : nom de la courbe sous le curseur
         
         # choix de la source pour la database
-        self.selected_ip = IntVar(self.tk_root)
+        self.selected_ip = StringVar(self.tk_root)
         self.selected_ip.set(self.ip_db_server)
 
         # initialisation des variables
@@ -197,6 +307,7 @@ class Main:
         # valeurs sur curseur souris
         self.display_valeur_x.set(False)
         self.display_valeur_y.set(True)
+        self.display_valeur_nom.set(True)
         self.mouse_info = None # pour placer le texte sur le curseur de la sourtis
         
         # memoire de l'ancienne position de la souris
@@ -214,6 +325,11 @@ class Main:
         
         #variables pour les différents zooms
         self.zoom_active = False # scale xy amnuel ou automatique
+        self.zoom_y_active = False   # échelle y fixée par un zoom (sinon automatique)
+        self.zoom_t_end = None       # fin de l'axe des temps pendant un zoom x
+        self.cursor_times = []       # curseurs verticaux (timestamps), v0.19
+        self.drag_start = None       # début du rectangle de zoom (bouton gauche)
+        self.right_mode = None       # 'new' pendant le placement d'un curseur (bouton droit)
         
         # variables pour les coordonnées de la zone
         self.select_area_x1 = 0
@@ -234,13 +350,11 @@ class Main:
 
         # variables de dimensions
         self.graduation_step = 2
-        self.V_PADX = 100 * self.win_width / self.max_width
-        self.V_PADY = 75 * self.win_width / self.max_width
-        # initialisations pour le graph
-        self.X_MIN = self.V_PADX
-        self.X_MAX = self.win_width - self.V_PADX
-        self.Y_MAX = self.V_PADY
-        self.Y_MIN = self.win_height * 0.8 - self.V_PADY
+        # v0.20 : facteur d'échelle et dimensions du graphique recalculés quand la fenêtre change de taille
+        self.scale = min(self.win_width / self.max_width, self.win_height / self.max_height)
+        self.cnv_w, self.cnv_h = self.win_width, int(self.win_height * 0.8)
+        self._resize_job = None
+        self.update_plot_geometry()
         
         # variables pour les échelles x et y
         self.echelle_x_min = 0
@@ -253,11 +367,18 @@ class Main:
         self.pady = 0
 
         # Polices 
-        self.FONT_LABEL = "".join(["Helvetica ",str(int(13*self.win_width/self.max_width))])
-        self.FONT_TEXT = "".join(["Helvetica ",str(int(26*self.win_width/self.max_width))])
-        self.FONT_TEXT_MEDIUM = "".join(["Helvetica ",str(int(12*self.win_width/self.max_width))])
-        self.FONT_TEXT_SMALL = "".join(["Helvetica ",str(int(10*self.win_width/self.max_width))])
-        self.FONT_TEMP = "".join(["Helvetica ",str(int(70*self.win_width/self.max_width))])
+        # polices "vivantes" : changer leur taille met à jour tous les textes qui les utilisent
+        self.font_bases = []
+        def scaled_font(base_size):
+            f = tkfont.Font(self.tk_root, family="Helvetica", size=max(8, int(base_size * self.scale)))
+            self.font_bases.append((f, base_size))
+            return f
+        self.FONT_LABEL = scaled_font(13)
+        self.FONT_TEXT = scaled_font(26)
+        self.FONT_TEXT_MEDIUM = scaled_font(12)
+        self.FONT_TEXT_SMALL = scaled_font(10)
+        self.FONT_TEMP = scaled_font(70)
+        self.FONT_MENU = tkfont.Font(self.tk_root, family="Helvetica", size=max(8, int(13 * self.scale)))  # menus : taille fixe
 
         # afficheurs
         self.COLOR_SALON = self.color_from_rgb((199, 77, 127))
@@ -452,97 +573,111 @@ class Main:
         v_column += v_column_span
  
         # initialize le canvas pour le graphique des températures
-        self.cnv = tk.Canvas(bg = self.COLOR_BG_CANVAS, height = 0.8 * self.win_height, width = self.win_width)
+        self.cnv = tk.Canvas(bg = self.COLOR_BG_CANVAS, height = 0.8 * self.win_height, width = self.win_width,
+                             highlightthickness = 0)
+        # le graphique (ligne 3) prend toute la place disponible, les colonnes se répartissent la largeur
+        self.tk_root.grid_rowconfigure(3, weight = 1)
+        for c in range(self.n_col):
+            self.tk_root.grid_columnconfigure(c, weight = 1)
+        self.cnv.grid(row = 3, column = 0, columnspan = 64, sticky = "nsew")
+        self.cnv.bind("<Configure>", self.on_canvas_resize)
+        self.tk_root.bind("<Configure>", self.on_root_resize)
 
         # create the menus
         menubar = Menu(self.tk_root)
-        filemenu = Menu(menubar, font = self.FONT_LABEL, tearoff=0)
-        filemenu.add_command(label="Exit", font = self.FONT_LABEL, command=self.on_exit)
-        menubar.add_cascade(label="File", font = self.FONT_LABEL, menu=filemenu)
+        filemenu = Menu(menubar, font = self.FONT_MENU, tearoff=0)
+        filemenu.add_command(label="Exit", font = self.FONT_MENU, command=self.on_exit)
+        menubar.add_cascade(label="File", font = self.FONT_MENU, menu=filemenu)
         
         # menu time
         timemenu = Menu(menubar, tearoff=0)
-        timemenu.add_radiobutton(label="6 hours", font = self.FONT_LABEL, variable = self.nbre_days_on_display, value = 0, command = lambda: self.change_days_on_display(0.25))
-        timemenu.add_radiobutton(label="12 hours", font = self.FONT_LABEL, variable = self.nbre_days_on_display, value = 1, command = lambda: self.change_days_on_display(0.5))
+        timemenu.add_radiobutton(label="6 hours", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 0, command = lambda: self.change_days_on_display(0.25))
+        timemenu.add_radiobutton(label="12 hours", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 1, command = lambda: self.change_days_on_display(0.5))
         timemenu.add_separator()
-        timemenu.add_radiobutton(label="1 day", font = self.FONT_LABEL, variable = self.nbre_days_on_display, value = 2, command = lambda: self.change_days_on_display(1))
-        timemenu.add_radiobutton(label="2 days", font = self.FONT_LABEL, variable = self.nbre_days_on_display, value = 3, command = lambda: self.change_days_on_display(2))
-        timemenu.add_radiobutton(label="4 days", font = self.FONT_LABEL, variable = self.nbre_days_on_display, value = 4, command = lambda: self.change_days_on_display(4))
-        timemenu.add_radiobutton(label="1 week", font = self.FONT_LABEL, variable = self.nbre_days_on_display, value = 5, command = lambda: self.change_days_on_display(7))
-        timemenu.add_radiobutton(label="2 weeks", font = self.FONT_LABEL, variable = self.nbre_days_on_display, value = 6, command = lambda: self.change_days_on_display(14))
-        timemenu.add_radiobutton(label="1 month", font = self.FONT_LABEL, variable = self.nbre_days_on_display, value = 7, command = lambda: self.change_days_on_display(30))
-        timemenu.add_radiobutton(label="3 months", font = self.FONT_LABEL, variable = self.nbre_days_on_display, value = 8, command = lambda: self.change_days_on_display(90))
-        timemenu.add_radiobutton(label="1 year", font = self.FONT_LABEL, variable = self.nbre_days_on_display, value = 9, command = lambda: self.change_days_on_display(365))
-        menubar.add_cascade(label="X-axis", font = self.FONT_LABEL, menu=timemenu)
+        timemenu.add_radiobutton(label="1 day", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 2, command = lambda: self.change_days_on_display(1))
+        timemenu.add_radiobutton(label="2 days", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 3, command = lambda: self.change_days_on_display(2))
+        timemenu.add_radiobutton(label="4 days", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 4, command = lambda: self.change_days_on_display(4))
+        timemenu.add_radiobutton(label="1 week", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 5, command = lambda: self.change_days_on_display(7))
+        timemenu.add_radiobutton(label="2 weeks", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 6, command = lambda: self.change_days_on_display(14))
+        timemenu.add_radiobutton(label="1 month", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 7, command = lambda: self.change_days_on_display(30))
+        timemenu.add_radiobutton(label="3 months", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 8, command = lambda: self.change_days_on_display(90))
+        timemenu.add_radiobutton(label="1 year", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 9, command = lambda: self.change_days_on_display(365))
+        menubar.add_cascade(label="X-axis", font = self.FONT_MENU, menu=timemenu)
         
         # menu courbes de température
         curvesmenu = Menu(menubar, tearoff=0)
         # afficheurs
-        curvesmenu.add_checkbutton(label="Salon", font = self.FONT_LABEL, variable = self.display_trace_salon, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="Bureau", font = self.FONT_LABEL, variable = self.display_trace_bureau, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="Extérieur", font = self.FONT_LABEL, variable = self.display_trace_ext, command = self.change_curves_on_display)
-        curvesmenu.add_command(label="Toggle", font = self.FONT_LABEL, command = lambda: self.select_trace_on_display("temp"))
+        curvesmenu.add_checkbutton(label="Salon", font = self.FONT_MENU, variable = self.display_trace_salon, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="Bureau", font = self.FONT_MENU, variable = self.display_trace_bureau, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="Extérieur", font = self.FONT_MENU, variable = self.display_trace_ext, command = self.change_curves_on_display)
+        curvesmenu.add_command(label="Toggle", font = self.FONT_MENU, command = lambda: self.select_trace_on_display("temp"))
         curvesmenu.add_separator()
         # PAC
-        curvesmenu.add_checkbutton(label="From PAC", font = self.FONT_LABEL, variable = self.display_trace_from_pac, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="To PAC", font = self.FONT_LABEL, variable = self.display_trace_to_pac, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="From accu", font = self.FONT_LABEL, variable = self.display_trace_from_accu, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="PAC from-to", font = self.FONT_LABEL, variable = self.display_trace_pac_ft, command = self.change_curves_on_display)
-        curvesmenu.add_command(label="PAC toggle", font = self.FONT_LABEL, command = lambda: self.select_trace_on_display("pac"))
+        curvesmenu.add_checkbutton(label="From PAC", font = self.FONT_MENU, variable = self.display_trace_from_pac, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="To PAC", font = self.FONT_MENU, variable = self.display_trace_to_pac, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="From accu", font = self.FONT_MENU, variable = self.display_trace_from_accu, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="PAC from-to", font = self.FONT_MENU, variable = self.display_trace_pac_ft, command = self.change_curves_on_display)
+        curvesmenu.add_command(label="PAC toggle", font = self.FONT_MENU, command = lambda: self.select_trace_on_display("pac"))
         curvesmenu.add_separator()
         # home
-        curvesmenu.add_checkbutton(label="On bypass", font = self.FONT_LABEL, variable = self.display_trace_on_bypass, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="To home", font = self.FONT_LABEL, variable = self.display_trace_to_home, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="From home rez", font = self.FONT_LABEL, variable = self.display_trace_from_home_rez, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="From home 1er", font = self.FONT_LABEL, variable = self.display_trace_from_home_1er, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="From home", font = self.FONT_LABEL, variable = self.display_trace_from_home, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="From bypass", font = self.FONT_LABEL, variable = self.display_trace_from_bypass, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="Home from-to", font = self.FONT_LABEL, variable = self.display_trace_home_ft, command = self.change_curves_on_display)
-        curvesmenu.add_command(label="Home toggle", font = self.FONT_LABEL, command = lambda: self.select_trace_on_display("home"))
+        curvesmenu.add_checkbutton(label="On bypass", font = self.FONT_MENU, variable = self.display_trace_on_bypass, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="To home", font = self.FONT_MENU, variable = self.display_trace_to_home, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="From home rez", font = self.FONT_MENU, variable = self.display_trace_from_home_rez, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="From home 1er", font = self.FONT_MENU, variable = self.display_trace_from_home_1er, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="From home", font = self.FONT_MENU, variable = self.display_trace_from_home, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="From bypass", font = self.FONT_MENU, variable = self.display_trace_from_bypass, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="Home from-to", font = self.FONT_MENU, variable = self.display_trace_home_ft, command = self.change_curves_on_display)
+        curvesmenu.add_command(label="Home toggle", font = self.FONT_MENU, command = lambda: self.select_trace_on_display("home"))
         curvesmenu.add_separator()
         # boiler
-        curvesmenu.add_checkbutton(label="To boiler", font = self.FONT_LABEL, variable = self.display_trace_to_boiler, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="In boiler", font = self.FONT_LABEL, variable = self.display_trace_in_boiler, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="From boiler", font = self.FONT_LABEL, variable = self.display_trace_from_boiler, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="Boiler from-to", font = self.FONT_LABEL, variable = self.display_trace_boiler_ft, command = self.change_curves_on_display)
-        curvesmenu.add_command(label="Boiler toggle", font = self.FONT_LABEL, command = lambda: self.select_trace_on_display("boiler"))
+        curvesmenu.add_checkbutton(label="To boiler", font = self.FONT_MENU, variable = self.display_trace_to_boiler, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="In boiler", font = self.FONT_MENU, variable = self.display_trace_in_boiler, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="From boiler", font = self.FONT_MENU, variable = self.display_trace_from_boiler, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="Boiler from-to", font = self.FONT_MENU, variable = self.display_trace_boiler_ft, command = self.change_curves_on_display)
+        curvesmenu.add_command(label="Boiler toggle", font = self.FONT_MENU, command = lambda: self.select_trace_on_display("boiler"))
         curvesmenu.add_separator()
         # states
-        curvesmenu.add_checkbutton(label="Pump boiler", font = self.FONT_LABEL, variable = self.display_trace_pump_boiler, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="Pump home", font = self.FONT_LABEL, variable = self.display_trace_pump_home, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="Boiler on-off", font = self.FONT_LABEL, variable = self.display_trace_boiler_on, command = self.change_curves_on_display)
-        curvesmenu.add_checkbutton(label="PAC on-off", font = self.FONT_LABEL, variable = self.display_trace_pac_on, command = self.change_curves_on_display)
-        curvesmenu.add_command(label="States toggle", font = self.FONT_LABEL, command = lambda: self.select_trace_on_display("states"))
+        curvesmenu.add_checkbutton(label="Pump boiler", font = self.FONT_MENU, variable = self.display_trace_pump_boiler, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="Pump home", font = self.FONT_MENU, variable = self.display_trace_pump_home, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="Boiler on-off", font = self.FONT_MENU, variable = self.display_trace_boiler_on, command = self.change_curves_on_display)
+        curvesmenu.add_checkbutton(label="PAC on-off", font = self.FONT_MENU, variable = self.display_trace_pac_on, command = self.change_curves_on_display)
+        curvesmenu.add_command(label="States toggle", font = self.FONT_MENU, command = lambda: self.select_trace_on_display("states"))
         curvesmenu.add_separator()
-        curvesmenu.add_command(label="All", font = self.FONT_LABEL, command = lambda: self.select_trace_on_display("all"))
-        curvesmenu.add_command(label="Zero", font = self.FONT_LABEL, command = lambda: self.select_trace_on_display("zero"))
-        menubar.add_cascade(label="Curves", font = self.FONT_LABEL, menu=curvesmenu)
+        curvesmenu.add_command(label="All", font = self.FONT_MENU, command = lambda: self.select_trace_on_display("all"))
+        curvesmenu.add_command(label="Zero", font = self.FONT_MENU, command = lambda: self.select_trace_on_display("zero"))
+        menubar.add_cascade(label="Curves", font = self.FONT_MENU, menu=curvesmenu)
         
         # menu mesures 
         self.mesuremenu = Menu(menubar, tearoff=0)
-        self.mesuremenu.add_checkbutton(label="Temps", font = self.FONT_LABEL, variable = self.display_valeur_x)
-        self.mesuremenu.add_checkbutton(label="Température", font = self.FONT_LABEL, variable = self.display_valeur_y)
+        self.mesuremenu.add_checkbutton(label="Temps", font = self.FONT_MENU, variable = self.display_valeur_x)
+        self.mesuremenu.add_checkbutton(label="Température", font = self.FONT_MENU, variable = self.display_valeur_y)
+        self.mesuremenu.add_checkbutton(label="Étiquette", font = self.FONT_MENU, variable = self.display_valeur_nom)
         self.mesuremenu.add_separator()
-        self.mesuremenu.add_command(label="Zoom x", font = self.FONT_LABEL, command=self.set_x_scale_change)
-        self.mesuremenu.add_command(label="Zoom y", font = self.FONT_LABEL, command=self.set_y_scale_change)
+        self.mesuremenu.add_command(label="Zoom x", font = self.FONT_MENU, command=self.set_x_scale_change)
+        self.mesuremenu.add_command(label="Zoom y", font = self.FONT_MENU, command=self.set_y_scale_change)
         self.mesuremenu.add_separator()
-        self.mesuremenu.add_command(label="No Zoom", font = self.FONT_LABEL, command=self.supress_all_zooms)
-        self.mesuremenu.add_command(label="No cursors", font = self.FONT_LABEL, command=self.remove_cursors)
-        menubar.add_cascade(label="Mesures", font = self.FONT_LABEL, menu=self.mesuremenu)
+        self.mesuremenu.add_command(label="No Zoom", font = self.FONT_MENU, command=self.supress_all_zooms)
+        self.mesuremenu.add_command(label="No cursors", font = self.FONT_MENU, command=self.remove_cursors)
+        menubar.add_cascade(label="Mesures", font = self.FONT_MENU, menu=self.mesuremenu)
         
         # menu database
         databasemenu = Menu(menubar, tearoff=0)
-#         databasemenu.add_radiobutton(label="192.168.1.108", font = self.FONT_LABEL, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.108"))
-        databasemenu.add_radiobutton(label="192.168.1.109", font = self.FONT_LABEL, variable = self.selected_ip,  command=lambda: self.select_database_ip("192.168.1.109"))
-        databasemenu.add_radiobutton(label="192.168.1.110", font = self.FONT_LABEL, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.110"))
-        databasemenu.add_radiobutton(label="192.168.1.143", font = self.FONT_LABEL, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.143"))
-        menubar.add_cascade(label="Data sce", font = self.FONT_LABEL, menu=databasemenu)
+#         databasemenu.add_radiobutton(label="192.168.1.108", font = self.FONT_MENU, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.108"))
+        databasemenu.add_radiobutton(label="192.168.1.109", font = self.FONT_MENU, variable = self.selected_ip,  command=lambda: self.select_database_ip("192.168.1.109"))
+        databasemenu.add_radiobutton(label="192.168.1.110", font = self.FONT_MENU, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.110"))
+        databasemenu.add_radiobutton(label="192.168.1.143", font = self.FONT_MENU, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.143"))
+        menubar.add_cascade(label="Data sce", font = self.FONT_MENU, menu=databasemenu)
         
+        # menu capteurs
+        sensormenu = Menu(menubar, tearoff=0)
+        sensormenu.add_command(label="DS18B20...", font = self.FONT_MENU, command=self.show_sensors)
+        menubar.add_cascade(label="Sensors", font = self.FONT_MENU, menu=sensormenu)
+
         # menu aide
         helpmenu = Menu(menubar, tearoff=0)
-        helpmenu.add_command(label="Help", font = self.FONT_LABEL, command=self.aide)
-        helpmenu.add_command(label="About...", font = self.FONT_LABEL, command=self.about)
-        menubar.add_cascade(label="Help", font = self.FONT_LABEL, menu=helpmenu)
+        helpmenu.add_command(label="Help", font = self.FONT_MENU, command=self.aide)
+        helpmenu.add_command(label="About...", font = self.FONT_MENU, command=self.about)
+        menubar.add_cascade(label="Help", font = self.FONT_MENU, menu=helpmenu)
 
         # on crée le menu
         self.tk_root.config(menu=menubar)
@@ -566,6 +701,11 @@ class Main:
         # PAC
         self.val_pac.set("".join([str(int(self.pac_on_off)), " %"]))
 
+        # laisser Tk placer les widgets pour connaître la vraie taille du graphique
+        self.tk_root.update_idletasks()
+        self.cnv_w, self.cnv_h = max(self.cnv.winfo_width(), 200), max(self.cnv.winfo_height(), 150)
+        self.update_plot_geometry()
+
         # read the database for data's for graph
         self.refresh_data_and_display(self.NBRE_DAYS_ON_GRAPH)
 
@@ -574,11 +714,15 @@ class Main:
 
         # interrompre les répétitions        
         self.kill_repetition_job()
+        # recharger toute la période annule les zooms
+        self.zoom_active = False
+        self.zoom_y_active = False
+        self.zoom_t_end = None
         
         # efface le graphique et affiche working pendant le travail
         self.cnv.delete("all")
-        self.cnv.grid(row = 3, column = 0, columnspan = 64)
-        self.cnv.create_text(int(self.win_width/2.25), int(self.win_height/3), font = self.FONT_TEXT, fill = self.FG_COLOR_WAIT, text = "... loading data ...")
+        self.cnv.grid(row = 3, column = 0, columnspan = 64, sticky = "nsew")
+        self.cnv.create_text(int(self.cnv_w/2), int(self.cnv_h/2), font = self.FONT_TEXT, fill = self.FG_COLOR_WAIT, text = "... loading data ...")
 #         self.cnv.update()
         self.cnv.update_idletasks()
         
@@ -602,13 +746,13 @@ class Main:
             print(first_record_in_db, last_record_in_db, delta_days)
             msg = "La base de données doit contenir 1 jour d'enregistrements avant de pouvoir afficher des courbes."
             msg += "\n\nRelancer le moniteur après 24 heures d'acquisitions."
-            tk.messagebox.showinfo("Nombre d'enregistrements insuffisant, le moniteur s'arrête", msg)
+            messagebox.showinfo("Nombre d'enregistrements insuffisant, le moniteur s'arrête", msg)
             exit()
         
         if first_record_in_db > time_begin_mesure:
             msg = "Le premier enregistrement de la base de donnée est plus récent que la date de début désirée.\n\n"
             msg += "La date de début est donc fixée à la date du premier enregistrement."
-            tk.messagebox.showinfo("Modification de la plage de données", msg)
+            messagebox.showinfo("Modification de la plage de données", msg)
             
             time_begin_mesure = time_end_mesure - timedelta(days = delta_days)
             
@@ -660,6 +804,8 @@ class Main:
                 self.data_for_graph.append([row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9], row[10],
                                        row[11], row[12], row[13], row[14], row[15], row[16], row[17], row[18], row[19], row[20]])
         i_last = len(self.data_for_graph) - 1
+        # dates des mesures (secondes), pour retrouver vite la courbe sous la souris
+        self.graph_times = [row[19].timestamp() for row in self.data_for_graph]
         
         # Calcul % PAC ON
         count_on = 0
@@ -694,41 +840,37 @@ class Main:
 
         # echelles min et max pour les ordonnées
         t_scale_start = datetime.now()
-        if not self.zoom_active:
+        if not self.zoom_y_active:
             self.echelle_y_min , self.echelle_y_max, self.graduation_step = self.get_minmax_echelle_y(self.data_for_graph)
             
         if self.debug:
             print("Calculated scales", "{0:.3f}".format((datetime.now() - t_scale_start).total_seconds()),"s")
             t_mes_start = datetime.now()
 
-        # initialize date and time
-        datetime_start_plot = self.data_for_graph[0][19]
-        datetime_start_plot_str = "".join([str(datetime_start_plot.year),"-",str(datetime_start_plot.month),"-", str(datetime_start_plot.day)," ",
-                             str(datetime_start_plot.hour),":",str(datetime_start_plot.minute),":",str(datetime_start_plot.second)]) 
-        datetime_obj_start_plot = datetime.strptime(datetime_start_plot_str, '%Y-%m-%d %H:%M:%S')
+        # axe des temps : se termine sur la dernière mesure affichée et couvre nbre_hours_on_graph
+        # v0.16 : les courbes sont placées selon l'heure de chaque mesure (et plus selon leur rang),
+        #         les dates de l'axe restent donc justes même s'il manque des mesures (trou dans tlog)
+        if self.zoom_active and self.zoom_t_end is not None:
+            datetime_end_plot = self.zoom_t_end
+        else:
+            datetime_end_plot = self.data_for_graph[-1][19].replace(microsecond=0)
+        datetime_obj_start_plot = datetime_end_plot - timedelta(hours=self.nbre_hours_on_graph)
 
         # initialize canvas
         self.cnv.delete("all")
-        self.cnv.grid(row = 3, column = 0, columnspan = 64)
+        self.cnv.grid(row = 3, column = 0, columnspan = 64, sticky = "nsew")
         self.cnv.configure(cursor = "tcross black")
-        # recreate cursors if exists
-        for mouse_pos_cursor_x in self.mouse_pos_cursors_x:
-            if mouse_pos_cursor_x > self.X_MIN:
-                self.mouse_cursors_x.append(self.cnv.create_line(mouse_pos_cursor_x, self.Y_MIN, mouse_pos_cursor_x, self.Y_MAX, fill=self.CURSOR_X_COLOR, dash=(2, 4), width = 2))
-        for mouse_pos_cursor_y in self.mouse_pos_cursors_y:
-            self.mouse_cursors_y.append(self.cnv.create_line(self.X_MIN, mouse_pos_cursor_y, self.X_MAX, mouse_pos_cursor_y, fill=self.CURSOR_Y_COLOR, dash=(2, 4), width = 2))
-
         # prendre en compte les events de la souris pour les zooms et les curseur de mesure
-        # bouton gauche
-        self.cnv.bind("<ButtonPress-1>", self.on_mouse_manage)
-        self.cnv.bind("<ButtonRelease-1>", self.on_mouse_manage)
-        self.cnv.bind("<B1-Motion>", self.on_mouse_manage)
-        # bouton droit
-        self.cnv.bind("<ButtonPress-3>", self.on_mouse_manage)
-        self.cnv.bind("<ButtonRelease-3>", self.on_mouse_manage)
-        self.cnv.bind("<B3-Motion>", self.on_mouse_manage)
-        # bouton du centre
-        self.cnv.bind("<ButtonPress-2>", self.on_mouse_manage)
+        # bouton gauche : rectangle de zoom (ou défilement hors du graphique)
+        self.cnv.bind("<ButtonPress-1>", self.on_left_press)
+        self.cnv.bind("<B1-Motion>", self.on_left_drag)
+        self.cnv.bind("<ButtonRelease-1>", self.on_left_release)
+        # bouton droit : curseurs verticaux
+        self.cnv.bind("<ButtonPress-3>", self.on_right_press)
+        self.cnv.bind("<B3-Motion>", self.on_right_drag)
+        self.cnv.bind("<ButtonRelease-3>", self.on_right_release)
+        # bouton du centre : tout réinitialiser
+        self.cnv.bind("<ButtonPress-2>", self.on_middle_press)
         # mouvement de la souris pour afficher les valeurs sur le curseur de la souris
         self.cnv.bind("<Motion>", self.on_mouse_move)
         
@@ -789,16 +931,20 @@ class Main:
             # increment = tic_space
             h_count += tic_space
 
-        # draw the graph
-        n_mes = len(self.data_for_graph)
-        x_data_to_pix = (self.X_MAX - self.X_MIN) / n_mes
+        # draw the graph : correspondance temps -> pixels
+        t_axis_start = datetime_obj_start_plot.timestamp()
+        t_axis_span = self.nbre_hours_on_graph * 3600
+        x_time_to_pix = (self.X_MAX - self.X_MIN) / t_axis_span
+        def x_of(ts):
+            return self.X_MIN + (ts.timestamp() - t_axis_start) * x_time_to_pix
+        # au-delà de cet écart entre deux points (secondes), on ne relie pas les courbes (trou dans les données)
+        gap_max = max(15 * 60, 3 / x_time_to_pix)
+        self.gap_max = gap_max   # aussi utilisé pour reconnaître la courbe sous la souris
+        old_t = 0
 
-        # find the x scale min and max for the graph
-        no_last_record = len(self.data_for_graph) - 1
-        date_start = self.data_for_graph[0][19]
-        date_end = self.data_for_graph[no_last_record][19]
-        self.echelle_x_min = date_start.timestamp()
-        self.echelle_x_max = date_end.timestamp()
+        # x scale min and max for the graph (utilisés par les curseurs et le zoom souris)
+        self.echelle_x_min = t_axis_start
+        self.echelle_x_max = t_axis_start + t_axis_span
         
         # initialize the old_values to 0
         old_y_salon, old_y_bureau, old_y_ext, old_y_from_pac, old_y_to_pac, old_y_from_accu, old_y_to_home, old_y_to_boiler, old_y_home_ft, \
@@ -810,8 +956,10 @@ class Main:
         for i, mes in enumerate(self.data_for_graph):
             # but not for the first pass because old value are not correct
             if i > 0: 
-                x = i * x_data_to_pix + self.V_PADX
+                x = x_of(mes[19])
                 if (x - old_x) > 1:
+                    if mes[19].timestamp() - old_t > gap_max:
+                        old_x = x   # trou dans les données : on ne trace pas de segment par-dessus
                    
                     # afficheurs
                     if self.display_trace_salon.get() and mes[12] != -333:
@@ -852,7 +1000,7 @@ class Main:
                     if self.display_trace_pac_ft.get() and mes[0] != -333 and mes[1] != -333:
                         t_pac_ft = mes[0] - mes[1]
                         y = y_val_to_pix * (t_pac_ft - self.echelle_y_min) + self.Y_MIN
-                        self.cnv.create_line(old_x, old_y_pac_ft, x, y + self.TRACE_WIDTH, width=self.TRACE_WIDTH, fill=self.COLOR_ON_BYPASS)
+                        self.cnv.create_line(old_x, old_y_pac_ft, x, y + self.TRACE_WIDTH, width=self.TRACE_WIDTH, fill=self.COLOR_FT_PAC)
                         old_y_pac_ft = y
                         
                     # Home
@@ -944,16 +1092,18 @@ class Main:
                         if s_pac_onoff == 1:
                             self.cnv.create_line(old_x, self.Y_MIN + 2.5, x, self.Y_MIN + 2.5 , width=5, fill=self.COLOR_PAC_ON_OFF)
                          
-                    if self.display_trace_boiler_on.get() and mes[17] != -1:
+                    if self.display_trace_boiler_on.get() and mes[18] != -1:
                         s_boiler_onoff = mes[18]
                         if s_boiler_onoff == 1:
                             self.cnv.create_line(old_x, self.Y_MIN + 8, x, self.Y_MIN + 8 , width=5, fill=self.COLOR_BOILER_ON_OFF)
                     
                     old_x = x
+                    old_t = mes[19].timestamp()
 
             else: # this is the first pass also initialize the old values
                 
-                old_x = i * x_data_to_pix + self.V_PADX
+                old_x = x_of(mes[19])
+                old_t = mes[19].timestamp()
                 
                 # afficheurs
                 if self.display_trace_salon.get():
@@ -1042,11 +1192,12 @@ class Main:
                     
                 old_x = old_x
             
+        # curseurs verticaux par-dessus les courbes
+        self.draw_cursors()
+
         self.t_elapsed = datetime.now() - t_start
-        secondes_decimales_str = str(self.t_elapsed).split(".")[1]
-        secondes_decimales_float = float(secondes_decimales_str)/1E6
-        t_elapsed = int((self.t_elapsed.seconds + secondes_decimales_float) * 1000)
-        t_pause = self.t_pause - t_elapsed
+        t_elapsed = int(self.t_elapsed.total_seconds() * 1000)
+        t_pause = max(1000, self.t_pause - t_elapsed)
 #         print(datetime.now(), "t_pause", t_pause)
         
         if self.debug:
@@ -1075,22 +1226,7 @@ class Main:
             self.id_last_fromdb_record = self.data_from_db[-1][20]
             self.id_last_displayed_record = self.id_last_fromdb_record
             
-            # recreate cursors if exists
-            pixels_pro_minute = (self.X_MAX - self.X_MIN) / self.nbre_hours_on_graph / 60
-            pixels_shift_left = n_removed * pixels_pro_minute
-
-            tmp_mouse_pos_cursors_x = list(self.mouse_pos_cursors_x)
-            self.mouse_pos_cursors_x.clear()
-            self.mouse_cursors_x.clear()
-
-            for mouse_pos_cursor_x in tmp_mouse_pos_cursors_x:
-                new_x = mouse_pos_cursor_x - pixels_shift_left
-                self.mouse_pos_cursors_x.append(new_x)
-                
-            self.mouse_cursors_y.clear()
-            for mouse_pos_cursor_y in self.mouse_pos_cursors_y:
-                self.mouse_cursors_y.append(self.cnv.create_line(self.X_MIN, mouse_pos_cursor_y, self.X_MAX, mouse_pos_cursor_y,
-                                                                 fill=self.CURSOR_Y_COLOR, dash=(2, 4), width = 2))
+            # les curseurs sont mémorisés par leur date : ils suivent seuls le défilement
 
         if self.debug:
             print("Pass", str(self.n_passe), "total time for this pass", "{0:.3f}".format((datetime.now() - t_start).total_seconds()),
@@ -1146,25 +1282,13 @@ class Main:
         
         # ok button pressed
         if v_choice == "ok":
-            self.remove_cursors()
             # do not accept x_min > x_max
             if get_x_min > get_x_max:
                 msg = "la valeur de x min doit être plus petite que x max"
-                tk.messagebox.showwarning("Erreur", msg)
+                messagebox.showwarning("Erreur", msg)
+            elif not self.zoom_on_time(time_begin_mesure, time_end_mesure):
+                messagebox.showwarning("Erreur", "Aucune mesure dans cette plage de temps")
             else:
-                # values seems to be good so search indexes for min and max
-                min_found = False
-                max_found = False
-                
-                for i, row in enumerate(self.data_from_db):
-                    
-                    if row[19] >= time_begin_mesure and not min_found:
-                        self.id_first_displayed_record = row[20]
-                        min_found = True
-                        
-                    if row[19] >= time_end_mesure and not max_found:
-                        self.id_last_displayed_record  = row[20]
-                        max_found = True
                 # set the zoom indicator
                 self.zoom_active = True
                 self.n_passe -= 1
@@ -1227,7 +1351,7 @@ class Main:
         
         # efface le graphique et affiche working pendant le travail
         self.cnv.delete("all")
-        self.cnv.create_text(int(self.win_width/2.25), int(self.win_height/3), font = self.FONT_TEXT, fill = self.FG_COLOR_WAIT, text = "... loading data ...")
+        self.cnv.create_text(int(self.cnv_w/2), int(self.cnv_h/2), font = self.FONT_TEXT, fill = self.FG_COLOR_WAIT, text = "... loading data ...")
         self.cnv.update()
         self.n_passe -= 1
         
@@ -1240,13 +1364,7 @@ class Main:
         # tuer la tache en cours
         self.kill_repetition_job()
         
-        # vider la mémoire des curseurs x
-        self.mouse_pos_cursors_x.clear()
-        self.mouse_cursors_x.clear()
-        
-        # vider la mémoire des curseurs y
-        self.mouse_pos_cursors_y.clear()
-        self.mouse_cursors_y.clear()
+        # les curseurs verticaux sont gardés (mémorisés par leur date)
         self.n_passe -= 1
 
         # mettre à jour l'affichage
@@ -1343,21 +1461,22 @@ class Main:
         # close the window
         ask_window.destroy()
         self.zoom_active = False
+        self.zoom_y_active = False
         
         # ok 
         if v_choice == "ok":
-            self.remove_cursors()
             # verify the limits
             if get_y_min > get_y_max:
                 # the limits are not ok so cancel the changes
                 msg = "la valeur de y min doit être plus petite que y max"
-                tk.messagebox.showwarning("Erreur", msg)
+                messagebox.showwarning("Erreur", msg)
             else:
                 # the limits are ok so apply the zoom
                 self.echelle_y_min = get_y_min
                 self.echelle_y_max = get_y_max
                 self.graduation_step = get_graduation_step
                 self.zoom_active = True
+                self.zoom_y_active = True
                 self.n_passe -= 1
                 self.refresh_display()
             
@@ -1367,152 +1486,206 @@ class Main:
 
     def supress_all_zooms(self):
 
-        # reinitialize the params ans the datas and display graph
-        self.remove_cursors()
+        # reinitialize the params ans the datas and display graph (les curseurs sont gardés)
         self.zoom_active = False
+        self.zoom_y_active = False
+        self.zoom_t_end = None
         self.n_passe -= 1
         self.graduation_step = self.get_y_graduation_step(self.echelle_y_min, self.echelle_y_max)
         self.refresh_data_and_display(self.NBRE_DAYS_ON_GRAPH)
 
 
-    def on_mouse_manage(self, event):
+    # ---------- souris : zoom (bouton gauche) et curseurs verticaux (bouton droit) — v0.19 ----------
+    def in_plot(self, event):
+        return self.X_MIN <= event.x <= self.X_MAX and self.Y_MAX <= event.y <= self.Y_MIN
 
-        # LEFT MOUSE BUTTON
-        # left mouse button in the graph area --> rectangle pour zoom
-        if str(event.type) == "ButtonPress" and event.num == 1 and event.x >= self.X_MIN and event.x <= self.X_MAX:
-            
-            self.mouse_x = event.x
-            self.mouse_y = event.y
-            
-            self.select_area_x1 = event.x
-            self.select_area_y1 = event.y
-            self.added_rectangle.append(self.cnv.create_rectangle(self.select_area_x1, self.select_area_y1, self.select_area_x1, self.select_area_y1, dash=(2, 4), outline=self.RECTANGLE_COLOR))
+    def clamp_xy(self, x, y):
+        return min(max(x, self.X_MIN), self.X_MAX), min(max(y, self.Y_MAX), self.Y_MIN)
 
-        # left mouse button on the left or right outside of the graph area --> scroll
-        elif str(event.type) == "ButtonPress" and event.num == 1 and (event.x < self.X_MIN or event.x > self.X_MAX):
-            
-            if self.mouse_scroll_left and (self.id_first_displayed_record > self.id_first_fromdb_record ):
-                self.id_first_displayed_record -= 1
-                self.id_last_displayed_record -= 1
-                self.refresh_display()
-                self.cnv.configure(cursor = "sb_left_arrow")
+    def x_to_time(self, x):
+        return (x - self.X_MIN) * (self.echelle_x_max - self.echelle_x_min) / (self.X_MAX - self.X_MIN) + self.echelle_x_min
 
-            if self.mouse_scroll_right and (self.id_last_displayed_record < self.id_last_fromdb_record):
-                self.id_first_displayed_record += 1
-                self.id_last_displayed_record += 1
-                self.refresh_display()
-                self.cnv.configure(cursor = "sb_right_arrow")
-            
-        # mouse move while left button pressed in the graph --> cursor
-        if str(event.type) == "Motion"  and event.state == 272 and event.x >= self.X_MIN and event.x <= self.X_MAX: # state 272 = left button
-            if abs(event.x - self.mouse_x) > 2 or abs(event.y - self.mouse_y) > 2:
-                for rectangle in self.added_rectangle:
-                    self.cnv.delete(rectangle)
-                self.select_area_x2 = event.x
-                self.select_area_y2 = event.y
-                self.added_rectangle.append(self.cnv.create_rectangle(self.select_area_x1, self.select_area_y1, self.select_area_x2, self.select_area_y2, dash=(2, 4), outline=self.RECTANGLE_COLOR))
-            
-        # mouse button release while left button pressed
-        if str(event.type) == "ButtonRelease"  and event.num == 1 \
-        and event.x >= self.X_MIN and event.x <= self.X_MAX \
-        and abs(self.select_area_x1 - event.x) > 10 \
-        and abs(self.select_area_y1 - event.y) > 10:
-                
-            self.kill_repetition_job()
-            for rectangle in self.added_rectangle:
-                self.cnv.delete(rectangle)
-            self.added_rectangle.clear()
+    def time_to_x(self, t):
+        return (t - self.echelle_x_min) * (self.X_MAX - self.X_MIN) / (self.echelle_x_max - self.echelle_x_min) + self.X_MIN
 
-# tbd #2    --> provisoirement on supprime tous les cuseurs de mesure
-#           --> voir tbd #2 dans refresh_display()
-            self.remove_cursors()
-# fin tbd
+    def y_to_celsius(self, y):
+        return (y - self.Y_MIN) * (self.echelle_y_max - self.echelle_y_min) / (self.Y_MAX - self.Y_MIN) + self.echelle_y_min
 
-            self.select_area_x2 = event.x
-            self.select_area_y2 = event.y
-            if self.select_area_x1 > self.select_area_x2:
-                self.select_area_x1, self.select_area_x2 = self.select_area_x2, self.select_area_x1
-            if self.select_area_y1 > self.select_area_y2:
-                self.select_area_y1, self.select_area_y2 = self.select_area_y2, self.select_area_y1
+    def celsius_to_y(self, c):
+        return (c - self.echelle_y_min) * (self.Y_MAX - self.Y_MIN) / (self.echelle_y_max - self.echelle_y_min) + self.Y_MIN
 
-             # here the zoom to be designed   
-            x_min_seconds = (self.select_area_x1 - self.X_MIN) * (self.echelle_x_max - self.echelle_x_min) / (self.X_MAX - self.X_MIN) + self.echelle_x_min
-            x_min_date = datetime.fromtimestamp(x_min_seconds).strftime('%Y-%m-%d %H:%M:%S')
-            x_min_date = datetime.strptime(x_min_date, '%Y-%m-%d %H:%M:%S')
-            
-            x_max_seconds = (self.select_area_x2 - self.X_MIN) * (self.echelle_x_max - self.echelle_x_min) / (self.X_MAX - self.X_MIN) + self.echelle_x_min
-            x_max_date = datetime.fromtimestamp(x_max_seconds).strftime('%Y-%m-%d %H:%M:%S')
-            x_max_date = datetime.strptime(x_max_date, '%Y-%m-%d %H:%M:%S')
+    def nearest_record(self, t):
+        """Mesure affichée la plus proche du temps t (timestamp), ou None."""
+        times = getattr(self, "graph_times", None)
+        if not times:
+            return None
+        i = bisect_left(times, t)
+        candidates = [j for j in (i - 1, i) if 0 <= j < len(times)]
+        j = min(candidates, key=lambda k: abs(times[k] - t))
+        return self.data_for_graph[j]
 
-            self.nbre_hours_on_graph = abs(x_max_date - x_min_date).seconds / 3600
-            
-            min_found = False
-            max_found = False
-            for row in self.data_from_db:
-                
-                if row[19] >= x_min_date and not min_found:
-                    self.id_first_displayed_record = row[20]
-                    min_found = True
-                    
-                if row[19] >= x_max_date and not max_found:
-                    self.id_last_displayed_record  = row[20]
-                    max_found = True
-            
-            y_min_celsius = (self.select_area_y1 - self.Y_MIN) * (self.echelle_y_max - self.echelle_y_min) / (self.Y_MAX - self.Y_MIN) + self.echelle_y_min
-            y_max_celsius = (self.select_area_y2 - self.Y_MIN) * (self.echelle_y_max - self.echelle_y_min) / (self.Y_MAX - self.Y_MIN) + self.echelle_y_min
-            self.echelle_y_min = y_max_celsius
-            self.echelle_y_max = y_min_celsius
-            
-            self.graduation_step = self.get_y_graduation_step(self.echelle_y_min, self.echelle_y_max)
+    @staticmethod
+    def format_duration(seconds):
+        seconds = int(round(abs(seconds)))
+        d, r = divmod(seconds, 86400)
+        h, r = divmod(r, 3600)
+        m = r // 60
+        if d:
+            return f"{d} j {h} h"
+        if h:
+            return f"{h} h {m:02d}"
+        return f"{m} min"
 
-            self.cnv.configure(cursor = "tcross black")
-            self.zoom_active = True
-            self.n_passe -= 1
-            
+    def zoom_on_time(self, time_begin, time_end):
+        """Affiche seulement les mesures entre time_begin et time_end (datetime). False si aucune mesure."""
+        rows = [row for row in self.data_from_db if time_begin <= row[19] <= time_end]
+        if len(rows) < 2:
+            return False
+        self.id_first_displayed_record = rows[0][20]
+        self.id_last_displayed_record = rows[-1][20]
+        self.nbre_hours_on_graph = (time_end - time_begin).total_seconds() / 3600
+        self.zoom_t_end = time_end
+        return True
+
+    # bouton gauche : rectangle de zoom
+    def on_left_press(self, event):
+        self.mouse_x, self.mouse_y = event.x, event.y
+        if self.in_plot(event):
+            self.drag_start = (event.x, event.y)
+            self.cnv.delete("zoom_rect")
+            self.cnv.create_rectangle(event.x, event.y, event.x, event.y, dash=(2, 4),
+                                      outline=self.RECTANGLE_COLOR, width=2, tags="zoom_rect")
+            return
+        self.drag_start = None
+        # clic à gauche ou à droite du graphique : défilement d'une mesure
+        if event.x < self.X_MIN and self.mouse_scroll_left and (self.id_first_displayed_record > self.id_first_fromdb_record):
+            self.id_first_displayed_record -= 1
+            self.id_last_displayed_record -= 1
+            self.zoom_t_end = None
             self.refresh_display()
+            self.cnv.configure(cursor = "sb_left_arrow")
+        if event.x > self.X_MAX and self.mouse_scroll_right and (self.id_last_displayed_record < self.id_last_fromdb_record):
+            self.id_first_displayed_record += 1
+            self.id_last_displayed_record += 1
+            self.zoom_t_end = None
+            self.refresh_display()
+            self.cnv.configure(cursor = "sb_right_arrow")
 
-        # RIGHT MOUSE BUTTON
-        # right mouse button
-        if str(event.type) == "ButtonPress" and event.num == 3 and event.y >= self.Y_MIN and event.y <= self.Y_MAX:
-            self.mouse_y = event.y
-            self.mouse_events_x.append(self.cnv.create_line(event.x, self.X_MIN, event.x, self.X_MAX, fill=self.CURSOR_X_COLOR, dash=(2, 4), width = 2))
+    def on_left_drag(self, event):
+        if self.drag_start is None:
+            return
+        x0, y0 = self.drag_start
+        x, y = self.clamp_xy(event.x, event.y)
+        self.cnv.coords("zoom_rect", x0, y0, x, y)
+        # indiquer la plage de temps sélectionnée
+        self.cnv.delete("zoom_info")
+        if abs(x - x0) >= 10:
+            t0, t1 = sorted((self.x_to_time(x0), self.x_to_time(x)))
+            txt = "".join([datetime.fromtimestamp(t0).strftime("%d.%m %H:%M"), " → ",
+                           datetime.fromtimestamp(t1).strftime("%d.%m %H:%M"),
+                           "  (", self.format_duration(t1 - t0), ")"])
+            self.cnv.create_text((x0 + x) / 2, min(y0, y) - 10, text=txt, fill=self.RECTANGLE_COLOR, tags="zoom_info")
 
-        # mouse move while right button pressed
-        if str(event.type) == "Motion"  and event.state == 1040 and event.y <= self.Y_MIN and event.y >= self.Y_MAX: # state 1040 = right button
-            
-            if abs(event.y - self.mouse_y) > 2:
-                
-                for mouse_event in self.mouse_events_y:
-                    self.cnv.delete(mouse_event)
+    def on_left_release(self, event):
+        if self.drag_start is None:
+            return
+        x0, y0 = self.drag_start
+        self.drag_start = None
+        self.cnv.delete("zoom_rect")
+        self.cnv.delete("zoom_info")
+        x1, y1 = self.clamp_xy(event.x, event.y)
+        if abs(x1 - x0) < 10:
+            return   # simple clic : pas de zoom
+        t_begin = datetime.fromtimestamp(self.x_to_time(min(x0, x1))).replace(microsecond=0)
+        t_end = datetime.fromtimestamp(self.x_to_time(max(x0, x1))).replace(microsecond=0)
+        self.kill_repetition_job()
+        if not self.zoom_on_time(t_begin, t_end):
+            self._job = self.tk_root.after(self.t_pause, self.refresh_display)
+            return
+        if abs(y1 - y0) >= 10:
+            # rectangle haut aussi : zoom en température, arrondi à la graduation
+            c_low, c_high = self.y_to_celsius(max(y0, y1)), self.y_to_celsius(min(y0, y1))
+            step = self.get_y_graduation_step(c_low, c_high)
+            self.echelle_y_min = floor(c_low / step) * step
+            self.echelle_y_max = ceil(c_high / step) * step
+            self.graduation_step = step
+            self.zoom_y_active = True
+        else:
+            # rectangle plat : zoom en temps seulement, échelle y recalculée
+            self.zoom_y_active = False
+        self.zoom_active = True
+        self.n_passe -= 1
+        self.refresh_display()
 
-                for mouse_event in self.mouse_events_x:
-                    self.cnv.delete(mouse_event)
-                self.mouse_events_x.append(self.cnv.create_line(event.x, self.Y_MIN, event.x, self.Y_MAX, fill=self.CURSOR_X_COLOR, dash=(2, 4), width = 2))
-                self.get_mouse_cursor_label(event)
-                self.mouse_x = event.x
-                self.mouse_y = event.y
+    # bouton droit : curseurs verticaux
+    def on_right_press(self, event):
+        self.right_mode = None
+        if not self.in_plot(event):
+            return
+        # clic droit sur un curseur existant -> le supprimer
+        for t in self.cursor_times:
+            if abs(self.time_to_x(t) - event.x) <= 5:
+                self.cursor_times.remove(t)
+                self.draw_cursors()
+                return
+        self.right_mode = "new"
+        self.cnv.delete("cursor_tmp")
+        self.cnv.create_line(event.x, self.Y_MIN, event.x, self.Y_MAX, fill=self.CURSOR_X_COLOR,
+                             dash=(2, 4), width=2, tags="cursor_tmp")
 
-        # mouse button release while right button pressed
-        if str(event.type) == "ButtonRelease"  and event.num == 3 and event.y <= self.Y_MIN and event.y >= self.Y_MAX:
-            
-            for mouse_event in self.mouse_events_y:
-                self.cnv.delete(mouse_event)
-            self.mouse_events_y.clear()
+    def on_right_drag(self, event):
+        if self.right_mode != "new":
+            return
+        x, _ = self.clamp_xy(event.x, event.y)
+        self.cnv.coords("cursor_tmp", x, self.Y_MIN, x, self.Y_MAX)
+        self.get_mouse_cursor_label(event)
 
-            for mouse_event in self.mouse_events_x:
-                self.cnv.delete(mouse_event)
-            self.mouse_events_x.clear()
-                
-            self.mouse_cursors_x.append(self.cnv.create_line(event.x, self.Y_MIN, event.x, self.Y_MAX, fill=self.CURSOR_X_COLOR, dash=(2, 4), width = 2))
-            self.mouse_pos_cursors_x.append(event.x)
+    def on_right_release(self, event):
+        if self.right_mode != "new":
+            return
+        self.right_mode = None
+        self.cnv.delete("cursor_tmp")
+        x, _ = self.clamp_xy(event.x, event.y)
+        rec = self.nearest_record(self.x_to_time(x))     # le curseur s'accroche sur une mesure
+        if rec is None:
+            return
+        self.cursor_times.append(rec[19].timestamp())
+        self.cursor_times.sort()
+        self.draw_cursors()
 
-        #CENTER MOUSE BUTTOM
-        # mouse center button pressed
-        if str(event.type) == "ButtonPress" and event.num == 2:
-            self.remove_cursors()
-            self.supress_all_zooms()
+    def on_middle_press(self, event):
+        self.remove_cursors()
+        self.supress_all_zooms()
 
-    
+    def draw_cursors(self):
+        """Dessine les curseurs verticaux : date/heure en haut, écart entre curseurs voisins,
+        et un point sur chaque courbe affichée à l'endroit où le curseur la coupe."""
+        self.cnv.delete("cursor")
+        prev_x, prev_t = None, None
+        for t in self.cursor_times:
+            if not (self.echelle_x_min <= t <= self.echelle_x_max):
+                prev_x, prev_t = None, None
+                continue
+            x = self.time_to_x(t)
+            self.cnv.create_line(x, self.Y_MIN, x, self.Y_MAX, fill=self.CURSOR_X_COLOR,
+                                 dash=(2, 4), width=2, tags="cursor")
+            self.cnv.create_text(x, self.Y_MAX - 10, text=datetime.fromtimestamp(t).strftime("%d.%m.%y %H:%M"),
+                                 fill=self.CURSOR_X_COLOR, font=self.FONT_LABEL, tags="cursor")
+            if prev_x is not None:
+                self.cnv.create_line(prev_x, self.Y_MAX + 8, x, self.Y_MAX + 8, arrow=tk.BOTH,
+                                     fill=self.CURSOR_X_COLOR, tags="cursor")
+                self.cnv.create_text((prev_x + x) / 2, self.Y_MAX + 18, text="Δ " + self.format_duration(t - prev_t),
+                                     fill=self.CURSOR_X_COLOR, font=self.FONT_LABEL, tags="cursor")
+            prev_x, prev_t = x, t
+            rec = self.nearest_record(t)
+            if rec is None:
+                continue
+            for name, shown, value, color in self.get_curves():
+                v = value(rec) if shown.get() else None
+                if v is not None and self.echelle_y_min <= v <= self.echelle_y_max:
+                    y = self.celsius_to_y(v)
+                    self.cnv.create_oval(x - 4, y - 4, x + 4, y + 4, fill=color, outline="black", tags="cursor")
+
     def on_mouse_move(self, event):
         
         if abs(event.x - self.mouse_x) > 2:
@@ -1529,43 +1702,158 @@ class Main:
             self.mouse_scroll_right = False
 
 
+    # ---------- adaptation à la taille de la fenêtre — v0.20 ----------
+    def update_plot_geometry(self):
+        """Marges et limites du graphique d'après la taille actuelle du canvas."""
+        self.V_PADX = max(70, 100 * self.scale)
+        self.V_PADY = max(50, 75 * self.scale)
+        self.X_MIN = self.V_PADX
+        self.X_MAX = max(self.X_MIN + 50, self.cnv_w - self.V_PADX)
+        self.Y_MAX = self.V_PADY
+        self.Y_MIN = max(self.Y_MAX + 50, self.cnv_h - self.V_PADY)
+
+    def on_root_resize(self, event):
+        # Tk envoie aussi les <Configure> de tous les widgets enfants : ne garder que la fenêtre
+        if event.widget is not self.tk_root:
+            return
+        scale = min(event.width / self.max_width, event.height / self.max_height)
+        if abs(scale - self.scale) > 0.01:
+            self.scale = scale
+            for f, base_size in self.font_bases:
+                f.configure(size = max(8, int(base_size * scale)))
+            self.update_plot_geometry()
+            self.schedule_redraw()
+
+    def on_canvas_resize(self, event):
+        if (event.width, event.height) == (self.cnv_w, self.cnv_h):
+            return
+        self.cnv_w, self.cnv_h = event.width, event.height
+        self.update_plot_geometry()
+        self.schedule_redraw()
+
+    def schedule_redraw(self):
+        # attendre que l'utilisateur ait fini de redimensionner avant de redessiner
+        if self._resize_job is not None:
+            self.tk_root.after_cancel(self._resize_job)
+        self._resize_job = self.tk_root.after(250, self.redraw_after_resize)
+
+    def redraw_after_resize(self):
+        self._resize_job = None
+        if not getattr(self, "data_from_db", None):
+            return            # données pas encore chargées
+        if self.drag_start is not None or self.right_mode is not None:
+            self.schedule_redraw()   # zoom ou curseur en cours : réessayer plus tard
+            return
+        self.kill_repetition_job()
+        self.n_passe -= 1
+        self.refresh_display()
+
+    def get_curves(self):
+        """Courbes de température : (nom, affichée ?, fonction valeur(mes) ou None, couleur)."""
+        def col(i):
+            return lambda m: m[i] if m[i] != -333 else None
+        def diff(a, b):
+            return lambda m: m[a] - m[b] if m[a] != -333 and m[b] != -333 else None
+        return [
+            ("Salon", self.display_trace_salon, col(12), self.COLOR_SALON),
+            ("Bureau", self.display_trace_bureau, col(13), self.COLOR_BUREAU),
+            ("Extérieur", self.display_trace_ext, col(14), self.COLOR_EXT),
+            ("From PAC", self.display_trace_from_pac, col(0), self.COLOR_FROM_PAC),
+            ("To PAC", self.display_trace_to_pac, col(1), self.COLOR_TO_PAC),
+            ("From accu", self.display_trace_from_accu, col(2), self.COLOR_FROM_ACCU),
+            ("PAC from-to", self.display_trace_pac_ft, diff(0, 1), self.COLOR_FT_PAC),
+            ("On bypass", self.display_trace_on_bypass, col(3), self.COLOR_ON_BYPASS),
+            ("To home", self.display_trace_to_home, col(4), self.COLOR_TO_HOME),
+            ("From home rez", self.display_trace_from_home_rez, col(5), self.COLOR_FROM_REZ),
+            ("From home 1er", self.display_trace_from_home_1er, col(6), self.COLOR_FROM_1ER),
+            ("From home", self.display_trace_from_home, col(7), self.COLOR_FROM_HOME),
+            ("From bypass", self.display_trace_from_bypass, col(8), self.COLOR_FROM_BYPASS),
+            ("Home from-to", self.display_trace_home_ft, diff(4, 7), self.COLOR_FT_HOME),
+            ("To boiler", self.display_trace_to_boiler, col(9), self.COLOR_TO_BOILER),
+            ("In boiler", self.display_trace_in_boiler, col(10), self.COLOR_IN_BOILER),
+            ("From boiler", self.display_trace_from_boiler, col(11), self.COLOR_FROM_BOILER),
+            ("Boiler from-to", self.display_trace_boiler_ft, diff(11, 9), self.COLOR_FT_BOILER),
+        ]
+
+    def find_curve_under_mouse(self, event, tolerance_px=6):
+        """Retourne (nom, valeur, date, couleur) de la courbe affichée la plus proche du curseur, ou None."""
+        if not getattr(self, "graph_times", None) or self.echelle_x_max <= self.echelle_x_min:
+            return None
+        sec_per_px = (self.echelle_x_max - self.echelle_x_min) / (self.X_MAX - self.X_MIN)
+        t_mouse = (event.x - self.X_MIN) * sec_per_px + self.echelle_x_min
+        # mesures situées à +/- 3 pixels du curseur (les données sont triées par date)
+        times = self.graph_times
+        i0 = bisect_left(times, t_mouse - 3 * sec_per_px)
+        i1 = bisect_right(times, t_mouse + 3 * sec_per_px)
+        window = self.data_for_graph[i0:i1]
+        # v0.22 : en zoom, les mesures sont espacées de plusieurs pixels et il n'y en a souvent aucune
+        # sous le curseur -> on prend aussi les 2 mesures qui encadrent la souris et on interpole
+        # la courbe entre elles, exactement comme le segment dessiné
+        j = bisect_right(times, t_mouse)
+        before = self.data_for_graph[j - 1] if j > 0 else None
+        after = self.data_for_graph[j] if j < len(times) else None
+        if before is not None and after is not None and times[j] - times[j - 1] > getattr(self, "gap_max", 900):
+            before = after = None          # trou dans les données : aucun segment dessiné ici
+        candidates = window + [m for m in (before, after) if m is not None]
+        if not candidates:
+            return None
+        nearest = min(candidates, key=lambda m: abs(m[19].timestamp() - t_mouse))
+        y_val_to_pix = (self.Y_MAX - self.Y_MIN) / (self.echelle_y_max - self.echelle_y_min)
+        def to_y(v):
+            return y_val_to_pix * (v - self.echelle_y_min) + self.Y_MIN
+        best = None
+        for name, shown, value, color in self.get_curves():
+            if not shown.get():
+                continue
+            ys = [to_y(v) for v in (value(m) for m in window) if v is not None]
+            if before is not None and after is not None:
+                vb, va = value(before), value(after)
+                if vb is not None and va is not None:
+                    tb, ta = times[j - 1], times[j]
+                    v_interp = vb + (va - vb) * (t_mouse - tb) / (ta - tb) if ta > tb else vb
+                    ys.append(to_y(v_interp))
+            if not ys:
+                continue
+            # distance à la bande verticale couverte par la courbe à cet endroit (gère les pics)
+            dist = max(0, min(ys) - event.y, event.y - max(ys))
+            if dist <= tolerance_px and (best is None or dist < best[0]):
+                v = value(nearest)
+                if v is None:      # mesure la plus proche invalide (-333) : prendre la voisine valide
+                    v = next((value(m) for m in sorted(candidates, key=lambda m: abs(m[19].timestamp() - t_mouse))
+                              if value(m) is not None), None)
+                best = (dist, name, v, nearest[19], color)
+        if best is None or best[2] is None:
+            return None
+        return best[1:]
+
     def get_mouse_cursor_label(self, event):
                 
         shift = 0
+        color = "black"
         degres_celsius = (event.y - self.Y_MIN) * (self.echelle_y_max - self.echelle_y_min) / (self.Y_MAX - self.Y_MIN) + self.echelle_y_min
         date_heure_seconds = (event.x - self.X_MIN) * (self.echelle_x_max - self.echelle_x_min) / (self.X_MAX - self.X_MIN) + self.echelle_x_min
         date_heure = datetime.fromtimestamp(date_heure_seconds).strftime('%Y-%m-%d \n%H:%M:%S')
+        lines = []
         if event.x >= self.X_MIN - 3 and event.x <= self.X_MAX + 3 and event.y >= self.Y_MAX - 3 and event.y <= self.Y_MIN + 3:
-            if self.display_valeur_x.get() and self.display_valeur_y.get():
-                lbl_text = "".join([date_heure, "\n", str("{0:.1f}".format(degres_celsius)), " °C"])
-                shift = 40
-            elif self.display_valeur_x.get():
-                lbl_text = "".join([date_heure])
-                shift = 30
-            elif self.display_valeur_y.get():
-                lbl_text = "".join([str("{0:.1f}".format(degres_celsius)), " °C"])
-                shift = 20
-            else:
-                lbl_text = ""
-        else:
-            lbl_text = ""
+            # v0.17 : si le curseur est sur une courbe -> nom de la courbe, date et valeur de la mesure
+            curve = self.find_curve_under_mouse(event) if self.display_valeur_nom.get() else None
+            if curve is not None:
+                name, value, date_mes, color = curve
+                lines.append(name)
+                date_heure = date_mes.strftime('%Y-%m-%d \n%H:%M:%S')
+                degres_celsius = value
+            if self.display_valeur_x.get():
+                lines.append(date_heure)
+            if self.display_valeur_y.get():
+                lines.append("".join([str("{0:.1f}".format(degres_celsius)), " °C"]))
+        lbl_text = "\n".join(lines)
+        shift = 10 * lbl_text.count("\n") + (10 if lbl_text else 0)
         self.cnv.delete(self.mouse_info)
-        self.mouse_info = self.cnv.create_text(event.x, event.y - shift, text = "", anchor='w')
-        self.cnv.itemconfigure(self.mouse_info, text = lbl_text)
+        self.mouse_info = self.cnv.create_text(event.x + 8, event.y - shift, text = lbl_text, anchor='w', fill = color)
     
     def remove_cursors(self):
-    
-        for mouse_cursor in self.mouse_cursors_x:
-            self.cnv.delete(mouse_cursor)
-            
-        self.mouse_pos_cursors_x.clear()
-        self.mouse_cursors_x.clear()
-        
-        for mouse_cursor in self.mouse_cursors_y:
-            self.cnv.delete(mouse_cursor)
-            
-        self.mouse_pos_cursors_y.clear()
-        self.mouse_cursors_y.clear()
+        self.cursor_times.clear()
+        self.cnv.delete("cursor")
         
     def get_y_graduation_step(self, sc_y_min, sc_y_max):
         
@@ -1699,7 +1987,7 @@ class Main:
 
     def about(self):
         
-        tk.messagebox.showinfo \
+        messagebox.showinfo \
             ("Monitor", "".join([ \
             "Version: ", self.VERSION_NO, " du ", self.VERSION_DATE, "\n", \
             "Status: ", self.VERSION_STATUS, "\n", \
@@ -1709,14 +1997,106 @@ class Main:
 
     def aide(self):
         
-        tk.messagebox.showwarning ("TMON", "".join(["Température monitor", "\n\n", "Aide pas encore rédigée !"]))
+        messagebox.showinfo("Monitor - aide", "\n".join([
+            "Souris sur le graphique :",
+            "",
+            "• Bouton gauche, glisser : zoom sur la zone sélectionnée",
+            "    – rectangle plat : zoom en temps seulement",
+            "    – rectangle haut : zoom en temps et en température",
+            "• Bouton droit : placer un curseur vertical (on peut glisser avant de relâcher)",
+            "• Bouton droit sur un curseur : le supprimer",
+            "• Bouton du milieu : supprimer les zooms et les curseurs",
+            "• Clic à gauche / à droite du graphique : défiler d'une mesure",
+            "",
+            "Menu Mesures : No Zoom, No cursors, Étiquette (nom de la courbe sous la souris).",
+            "Menu Sensors : liste des capteurs DS18B20 détectés et leur désignation."]))
         
     def versions(self):
         pass
 
+    W1_DIR = Path("/sys/bus/w1/devices")
+    ERR = -333    # valeur enregistrée par le logger quand une mesure manque
+
+    def get_sensor_list(self):
+        """Construit la liste des capteurs DS18B20 à afficher.
+
+        - Moniteur sur le Pi (bus 1-wire local) : capteurs réellement présents sur le bus,
+          y compris ceux inconnus de tsensor.
+        - Moniteur sur le PC : pas d'accès au bus -> un capteur connu est considéré comme
+          détecté si sa dernière mesure dans tlog est valide (≠ -333).
+        Retourne (lignes, texte_source), lignes = [(id, champ, désignation, valeur, état), ...]
+        """
+        known = {sid: (field, txt) for sid, field, txt in self.mysql_logger.get_ds18b20_sensors() if sid}
+        ts, last = self.mysql_logger.get_last_values([f for f, _ in known.values()])
+
+        def val_txt(field):
+            v = last.get(field)
+            return "—" if v is None or v <= self.ERR else f"{v:.1f} °C"
+
+        rows = []
+        if self.W1_DIR.is_dir():
+            on_bus = sorted(d.name for d in self.W1_DIR.glob("28-*"))
+            for sid in on_bus:
+                if sid in known:
+                    field, txt = known[sid]
+                    rows.append((sid, field, txt, val_txt(field), "détecté"))
+                else:
+                    rows.append((sid, "", "(inconnu)", "—", "détecté, inconnu"))
+            for sid, (field, txt) in known.items():
+                if sid not in on_bus:
+                    rows.append((sid, field, txt, val_txt(field), "absent du bus"))
+            source = f"Bus 1-wire local ({len(on_bus)} capteurs détectés)"
+        else:
+            for sid, (field, txt) in known.items():
+                v = last.get(field)
+                ok = v is not None and v > self.ERR
+                rows.append((sid, field, txt, val_txt(field), "détecté" if ok else "pas de mesure"))
+            n_ok = sum(1 for r in rows if r[4] == "détecté")
+            source = (f"D'après la dernière mesure de tlog ({n_ok} capteurs détectés)\n"
+                      "Les capteurs inconnus de tsensor ne sont visibles que depuis le Pi.")
+        if ts is not None:
+            source += f"\nDernière mesure : {ts:%d.%m.%Y %H:%M:%S}"
+        return rows, source
+
+    def show_sensors(self):
+        win = tk.Toplevel(self.tk_root)
+        win.title("Capteurs DS18B20")
+        win.transient(self.tk_root)
+
+        lbl = tk.Label(win, justify="left", anchor="w", font=self.FONT_MENU)
+        lbl.pack(fill="x", padx=10, pady=(10, 5))
+
+        cols = ("id", "champ", "designation", "valeur", "etat")
+        heads = ("ID 1-wire", "Champ", "Désignation", "Dernière valeur", "État")
+        widths = (170, 60, 200, 120, 140)
+        style = ttk.Style(win)
+        style.configure("Sensors.Treeview", font=self.FONT_MENU, rowheight=self.FONT_MENU.metrics("linespace") + 6)
+        tree = ttk.Treeview(win, columns=cols, show="headings", style="Sensors.Treeview")
+        for c, h, w in zip(cols, heads, widths):
+            tree.heading(c, text=h)
+            tree.column(c, width=w, anchor="w")
+        tree.tag_configure("inconnu", foreground="dark orange")
+        tree.tag_configure("absent", foreground="red")
+        tree.pack(fill="both", expand=True, padx=10)
+
+        def fill():
+            tree.delete(*tree.get_children())
+            rows, source = self.get_sensor_list()
+            for r in rows:
+                tag = "inconnu" if "inconnu" in r[4] else ("absent" if r[4] != "détecté" else "")
+                tree.insert("", "end", values=r, tags=(tag,))
+            tree.configure(height=max(5, min(len(rows), 25)))
+            lbl.configure(text=source)
+
+        btns = tk.Frame(win)
+        btns.pack(pady=10)
+        tk.Button(btns, text="Rafraîchir", command=fill).pack(side="left", padx=5)
+        tk.Button(btns, text="Fermer", command=win.destroy).pack(side="left", padx=5)
+        fill()
+
     def kill_repetition_job(self):
         if self._job is not None:
-            self.tk_root.after_cancel(main._job)
+            self.tk_root.after_cancel(self._job)
             self._job = None
     
     def on_exit(self):
