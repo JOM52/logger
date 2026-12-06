@@ -7,6 +7,10 @@ written by Joseph Metrailler
 2019-2020
 to display and graph our house temperatures
 
+06.12.2026 version 1.3  : menu Curves -> "Save as startup" enregistre les courbes affichées dans tmonitor_curves
+06.12.2026 version 1.2  : courbes affichées au lancement lues dans la table tmonitor_curves (si elle existe)
+06.12.2026 version 1.1  : fenêtre adaptée à l'écran : ouverte en plein écran (maximisée), plus de limite à 1920x1080,
+                          textes et graphique proportionnels à la taille de la fenêtre aussi sur les grands écrans
 06.12.2026 version 1.0  : version stable (contenu = 0.26 ci-dessous)
 06.12.2026 version 0.26 : identifiants de la base lus dans logger_config.ini (non versionné) ;
                           un seul rafraîchissement programmé à la fois (plus de boucles en double) ;
@@ -184,6 +188,26 @@ class Mysql:
             rows.append(t + st + [r[19], i])
         return rows, t_first, t_last
 
+    def get_curves_at_start(self):
+        """v1.2 : {curve_key: shown} de la table tmonitor_curves ; {} si la table n'existe pas ou est illisible."""
+        rows = self._query("SELECT curve_key, shown FROM tmonitor_curves", retries=1, fatal=False)
+        return {k: bool(v) for k, v in rows} if rows else {}
+
+    def save_curves_at_start(self, curves):
+        """v1.3 : curves = [(curve_key, curve_txt, sort_no, shown), ...] -> tmonitor_curves.
+        Crée les lignes manquantes. Renvoie None si OK, sinon le message d'erreur (pas d'arrêt du programme)."""
+        sql = ("INSERT INTO tmonitor_curves (curve_key, curve_txt, sort_no, shown) VALUES (%s, %s, %s, %s) "
+               "ON DUPLICATE KEY UPDATE shown = VALUES(shown)")
+        try:
+            if self.con is None:
+                self._connect()
+            with self.con.cursor() as cur:
+                cur.executemany(sql, curves)
+            return None
+        except pymysql.MySQLError as e:
+            self.con = None
+            return str(e)
+
     def get_ds18b20_sensors(self):
         """Capteurs DS18B20 de tsensor : [(sensor_id, sensor_field, sensor_txt), ...]."""
         return self._query("SELECT sensor_id, sensor_field, sensor_txt FROM tsensor "
@@ -244,7 +268,7 @@ class Main:
 
         # version infos
         self.VERSION_NAME = "Monitor" 
-        self.VERSION_NO = "1.0" 
+        self.VERSION_NO = "1.3" 
         self.VERSION_DATE = "06.12.2026"
         self.VERSION_DESCRIPTION = "Toutes les fonctionnalités sont implémentées"
         self.VERSION_STATUS = "stable"
@@ -260,12 +284,13 @@ class Main:
         self.t_elapsed = datetime.now() - datetime.now() 
 
         # variables de dimensions ecran
+        # v1.1 : 1920x1080 n'est plus une limite, seulement la taille de référence pour l'échelle des textes
         self.max_width = 1920
         self.max_height = 1080
         screen_width = tk_root.winfo_screenwidth()  
         screen_height = tk_root.winfo_screenheight()  
-        self.win_width_th = min(self.max_width, screen_width)
-        self.win_height_th = min(self.max_height, screen_height)
+        self.win_width_th = screen_width
+        self.win_height_th = screen_height
 
 
         # reduire de pc_red la taille utilisée par l'application
@@ -280,6 +305,9 @@ class Main:
         # main windows
         self.tk_root = tk_root
         self.tk_root.geometry("%dx%d+%d+%d" % (self.win_width, self.win_height, self.win_pos_x, self.win_pos_y))
+        # v1.1 : ouvrir la fenêtre maximisée (taille de l'écran moins la barre des tâches) ;
+        #        la taille ci-dessus (90 % de l'écran) sert quand on la « restaure »
+        self.maximize_window()
         self.tk_root.configure(background='grey95')
         
         
@@ -382,6 +410,14 @@ class Main:
         self.display_trace_boiler_on.set(True)
         self.display_trace_pac_on.set(True)
         
+        # v1.2 : les valeurs ci-dessus sont remplacées par celles de la table tmonitor_curves (si elle existe)
+        for key, shown in self.mysql_logger.get_curves_at_start().items():
+            var = getattr(self, "display_trace_" + str(key), None)
+            if isinstance(var, IntVar):
+                var.set(shown)
+            else:
+                print("tmonitor_curves : courbe inconnue", key)
+
         # valeurs sur curseur souris
         self.display_valeur_x.set(False)
         self.display_valeur_y.set(True)
@@ -727,6 +763,8 @@ class Main:
         curvesmenu.add_separator()
         curvesmenu.add_command(label="All", font = self.FONT_MENU, command = lambda: self.select_trace_on_display("all"))
         curvesmenu.add_command(label="Zero", font = self.FONT_MENU, command = lambda: self.select_trace_on_display("zero"))
+        curvesmenu.add_separator()
+        curvesmenu.add_command(label="Save as startup", font = self.FONT_MENU, command = self.save_curves_at_start)
         menubar.add_cascade(label="Curves", font = self.FONT_MENU, menu=curvesmenu)
         
         # menu mesures 
@@ -1851,6 +1889,18 @@ class Main:
 
 
     # ---------- adaptation à la taille de la fenêtre — v0.20 ----------
+    def maximize_window(self):
+        """v1.1 : fenêtre maximisée. Windows : state('zoomed') ; Linux / Raspberry Pi : attribut -zoomed."""
+        try:
+            self.tk_root.state("zoomed")
+            return
+        except tk.TclError:
+            pass
+        try:
+            self.tk_root.attributes("-zoomed", True)
+        except tk.TclError:
+            pass   # gestionnaire de fenêtres qui ne le permet pas : on garde 90 % de l'écran
+
     def update_plot_geometry(self):
         """Marges et limites du graphique d'après la taille actuelle du canvas."""
         self.V_PADX = max(70, 100 * self.scale)
@@ -1895,6 +1945,33 @@ class Main:
         self.kill_repetition_job()
         self.n_passe -= 1
         self.refresh_display()
+
+    # v1.3 : courbes de la table tmonitor_curves (clé = suffixe de display_trace_..., libellé)
+    START_CURVES = [
+        ("salon", "Salon (t12)"), ("bureau", "Bureau (t13)"), ("ext", "Extérieur (t14)"),
+        ("from_pac", "From PAC (t0)"), ("to_pac", "To PAC (t1)"), ("from_accu", "From accu (t2)"),
+        ("pac_ft", "PAC from-to (t0 - t1)"), ("on_bypass", "On bypass (t3)"), ("to_home", "To home (t4)"),
+        ("from_home_rez", "From home rez (t5)"), ("from_home_1er", "From home 1er (t6)"),
+        ("from_home", "From home (t7)"), ("from_bypass", "From bypass (t8)"), ("home_ft", "Home from-to (t4 - t7)"),
+        ("to_boiler", "To boiler (t9)"), ("in_boiler", "In boiler (t10)"), ("from_boiler", "From boiler (t11)"),
+        ("boiler_ft", "Boiler from-to (t11 - t9)"), ("pump_boiler", "Pompe boiler (s10)"),
+        ("pump_home", "Pompe home (s11)"), ("pac_on", "PAC on-off (s20)"), ("boiler_on", "Boiler on-off (s21)"),
+    ]
+
+    def save_curves_at_start(self):
+        """Menu Curves -> Save as startup : les courbes affichées maintenant seront affichées au prochain lancement."""
+        curves = [(key, txt, no, int(bool(getattr(self, "display_trace_" + key).get())))
+                  for no, (key, txt) in enumerate(self.START_CURVES, start=1)]
+        err = self.mysql_logger.save_curves_at_start(curves)
+        if err:
+            messagebox.showerror("Save as startup",
+                                 "Impossible d'enregistrer dans la table tmonitor_curves :\n" + err +
+                                 "\n\nLa table existe-t-elle (create_tmonitor_curves.sql) et l'utilisateur "
+                                 "a-t-il le droit INSERT / UPDATE ?")
+        else:
+            shown = [txt for key, txt, no, v in curves if v]
+            messagebox.showinfo("Save as startup", "Courbes affichées au prochain lancement :\n\n" +
+                                ("\n".join(shown) if shown else "(aucune)"))
 
     def get_curves(self):
         """Courbes de température : (nom, affichée ?, fonction valeur(mes) ou None, couleur)."""
