@@ -7,6 +7,8 @@ puis enregistrement dans la table tlog. Exécuté chaque minute par cron.
 
 Bus 1-wire sur GPIO : dtoverlay=w1-gpio dans /boot/config.txt (ou /boot/firmware/config.txt).
 
+Version 1.0 — 06.12.2026 : version stable du projet logger (contenu = 2.2.0 ci-dessous)
+
 Version 2.2.0 — 06.12.2026
   - identifiants de la base lus dans logger_config.ini (non versionné), plus de mot de passe dans le code
   - base inaccessible : la mesure est gardée dans tlog_tampon.jsonl et enregistrée au prochain passage
@@ -39,7 +41,7 @@ from pathlib import Path
 
 import pymysql
 
-VERSION = "2.2.0"
+VERSION = "1.0"
 
 # --- configuration -----------------------------------------------------------
 W1_DIR = Path("/sys/bus/w1/devices")

@@ -7,6 +7,7 @@ written by Joseph Metrailler
 2019-2020
 to display and graph our house temperatures
 
+06.12.2026 version 1.0  : version stable (contenu = 0.26 ci-dessous)
 06.12.2026 version 0.26 : identifiants de la base lus dans logger_config.ini (non versionné) ;
                           un seul rafraîchissement programmé à la fois (plus de boucles en double) ;
                           base inaccessible pendant le suivi -> la fenêtre ne se fige plus, nouvel essai à la passe suivante ;
@@ -243,10 +244,10 @@ class Main:
 
         # version infos
         self.VERSION_NAME = "Monitor" 
-        self.VERSION_NO = "0.26" 
+        self.VERSION_NO = "1.0" 
         self.VERSION_DATE = "06.12.2026"
-        self.VERSION_DESCRIPTION = "All the functionalities are implemented, still some details to settle and all to test thoroughly"
-        self.VERSION_STATUS = "beta"
+        self.VERSION_DESCRIPTION = "Toutes les fonctionnalités sont implémentées"
+        self.VERSION_STATUS = "stable"
         self.VERSION_AUTEUR = "Joseph metrailler"
         
         self.debug = False
