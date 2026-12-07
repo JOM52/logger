@@ -1,5 +1,0 @@
-exporter:
-mysqldump -upi -p logger > /media/pi/TEMP_DB/20200509_logger.sql
-
-importer:
-sudo mysql -upi -p logger < /media/pi/TEMP_DB/20200509_logger.sql

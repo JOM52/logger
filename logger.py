@@ -3,7 +3,11 @@
 """
 logger.py
 Acquisition des températures (DS18B20 câblés) et des états (DS2413),
-puis enregistrement dans la table tlog. Exécuté chaque minute par cron.
+puis enregistrement dans la table tlog. Une mesure par exécution.
+Lancé par le service systemd logger.service (Restart=always, RestartSec=120) :
+environ une mesure toutes les 2 min 15 s. Journal : journalctl -u logger.
+Attention : tlog.time_stamp est ON UPDATE current_timestamp() -> tout UPDATE sur tlog
+doit contenir time_stamp = time_stamp (logger.py ne fait que des INSERT dans tlog).
 
 Bus 1-wire sur GPIO : dtoverlay=w1-gpio dans /boot/config.txt (ou /boot/firmware/config.txt).
 

@@ -2,11 +2,25 @@
 # -*- coding: utf-8 -*-
 
 """
-temp_monitor.py
-written by Joseph Metrailler
-2019-2020
-to display and graph our house temperatures
+monitor.py
+Joseph Metrailler, 2019-2026
 
+Affiche en temps réel et en graphique les températures de la maison enregistrées
+par logger.py dans la table tlog de la base MariaDB « logger » (sur le Raspberry Pi).
+
+Configuration : logger_config.ini, section [database] (host, user, password, name),
+                voir logger_config.example.ini.
+Tables lues   : tlog (mesures), tsensor (capteurs DS18B20),
+                tmonitor_curves (courbes affichées au lancement, facultative).
+Lancement     : python monitor.py
+                python monitor.py --local  -> copie locale de la base sur le PC (logger_config_local.ini,
+                créé par copie_locale_db.bat à partir du dernier dump du dossier sql)
+
+Historique :
+06.12.2026 version 1.7  : option --local : lit logger_config_local.ini (copie locale de la base sur le PC)
+06.12.2026 version 1.6  : commentaires mis à jour, docstrings pour toutes les classes et fonctions
+06.12.2026 version 1.5  : menu Data sce supprimé, le serveur de la base est celui de logger_config.ini ([database] host)
+06.12.2026 version 1.4  : menu Data sce -> seulement 192.168.1.165 (109, 110 et 143 supprimés)
 06.12.2026 version 1.3  : menu Curves -> "Save as startup" enregistre les courbes affichées dans tmonitor_curves
 06.12.2026 version 1.2  : courbes affichées au lancement lues dans la table tmonitor_curves (si elle existe)
 06.12.2026 version 1.1  : fenêtre adaptée à l'écran : ouverte en plein écran (maximisée), plus de limite à 1920x1080,
@@ -50,10 +64,16 @@ import pymysql
 
 
 class Mysql:
-    """Accès à la table tlog (remplace lib/mysql_lib_logger.py, mêmes méthodes, mêmes colonnes)."""
+    """Accès à la base « logger » : tables tlog, tsensor et tmonitor_curves.
 
-    CONFIG_FILES = [Path(__file__).resolve().parent / "logger_config.ini",
-                    Path.home() / ".config" / "logger" / "logger_config.ini"]
+    Une connexion persistante (autocommit), requêtes paramétrées. Remplace lib/mysql_lib_logger.py.
+    Les lignes de mesures ont l'ordre de colonnes COLS (voir la docstring de Main).
+    """
+
+    LOCAL = "--local" in sys.argv[1:]   # python monitor.py --local : copie locale de la base (PC)
+    CONFIG_FILES = ([Path(__file__).resolve().parent / "logger_config_local.ini"] if LOCAL else
+                    [Path(__file__).resolve().parent / "logger_config.ini",
+                     Path.home() / ".config" / "logger" / "logger_config.ini"])
     _cfg = None
 
     @classmethod
@@ -64,7 +84,9 @@ class Mysql:
             if not cp.read(cls.CONFIG_FILES, encoding="utf-8") or not cp.has_section("database"):
                 msg = ("Fichier de configuration introuvable ou incomplet :\n"
                        + "\n".join(map(str, cls.CONFIG_FILES))
-                       + "\n\nCopier logger_config.example.ini en logger_config.ini et y mettre le mot de passe.")
+                       + ("\n\nLancer d'abord copie_locale_db.bat pour créer la copie locale de la base."
+                          if cls.LOCAL else
+                          "\n\nCopier logger_config.example.ini en logger_config.ini et y mettre le mot de passe."))
                 print(msg)
                 messagebox.showerror("Configuration", msg)
                 sys.exit(1)
@@ -77,6 +99,7 @@ class Mysql:
             "s10, s11, s20, s21, time_stamp, id")
 
     def __init__(self, ip_db_server):
+        """Ouvre la connexion à la base (paramètres de logger_config.ini). Arrête le programme si la base est inaccessible."""
         cfg = self.config()
         self.DB_USER, self.DB_PASSWORD, self.DB_NAME = cfg["user"], cfg["password"], cfg["name"]
         self.server_ip = ip_db_server
@@ -101,6 +124,7 @@ class Mysql:
 
     def _connect(self):
         # autocommit=True : sinon une connexion persistante ne voit pas les nouvelles mesures
+        """Ouvre une nouvelle connexion PyMySQL (autocommit, délai de connexion 10 s)."""
         self.con = pymysql.connect(host=self._host(), user=self.DB_USER, password=self.DB_PASSWORD,
                                    database=self.DB_NAME, connect_timeout=10, autocommit=True)
 
@@ -127,12 +151,19 @@ class Mysql:
                     time.sleep(delay)
 
     def get_first_mesured_temperature(self):
+        """Premier enregistrement de tlog selon l'id : (time_stamp, t12, t13, t14).
+
+        Attention : l'historique 2016-2017 importé après coup a des id plus grands ;
+        la vraie première date est donnée par get_time_range().
+        """
         return self._query("SELECT time_stamp, t12, t13, t14 FROM tlog ORDER BY id ASC LIMIT 1")[0]
 
     def get_last_mesured_temperature(self):
+        """Dernier enregistrement de tlog selon l'id : (time_stamp, t12, t13, t14)."""
         return self._query("SELECT time_stamp, t12, t13, t14 FROM tlog ORDER BY id DESC LIMIT 1")[0]
 
     def get_temp_for_graph(self, nbre_hours_on_graph):
+        """Mesures des nbre_hours_on_graph dernières heures (colonnes COLS), triées par id."""
         time_end = self.get_last_mesured_temperature()[0]
         time_begin = time_end - timedelta(hours=nbre_hours_on_graph)
         return self._query(f"SELECT {self.COLS} FROM tlog WHERE time_stamp BETWEEN %s AND %s ORDER BY id",
@@ -229,8 +260,9 @@ class Mysql:
 
 class Main:
     
-    """ Cette classe permet d'afficher les graphiques des températures enregistrée dans
-        la base de donnée 'logger' (par defaut sur mysql server '192.168.1.109')
+    """ Fenêtre principale : afficheurs des températures actuelles, menus et graphique des
+        températures enregistrées dans la base « logger » (serveur indiqué dans logger_config.ini).
+        Rafraîchie toutes les 60 s avec les nouvelles mesures.
         ------------------------------------------------------------
         index : dans data_from_db et data_for_graph
         field name : nom du champ dans la base de donnée
@@ -256,8 +288,9 @@ class Main:
         17      s20         pac on-off
         18      s21         boiler on-off
         19      time_stamp  date et heure acquisition
-        20      id          id du record 
+        20      id          id du record (en mode All data : numéro de ligne)
         ------------------------------------------------------------
+        -333 = pas de mesure pour une température, -1 = pas de valeur pour un état
         
     10.08.2020 version 0.13 : refresh_data_and_display() -> corrigé date de début si date de début désirée plus petite que date 1er enregistrement db
     13.08.2020 version 0.14 : monitor.py et mysql_lib_logger.py -> supprimé les prints inutiles
@@ -266,9 +299,10 @@ class Main:
     
     def __init__(self, tk_root):
 
-        # version infos
+        # informations de version (menu Help > About)
+        """Crée la fenêtre, les afficheurs, les menus et le canvas, puis lit les données et dessine le graphique."""
         self.VERSION_NAME = "Monitor" 
-        self.VERSION_NO = "1.3" 
+        self.VERSION_NO = "1.7" 
         self.VERSION_DATE = "06.12.2026"
         self.VERSION_DESCRIPTION = "Toutes les fonctionnalités sont implémentées"
         self.VERSION_STATUS = "stable"
@@ -280,7 +314,7 @@ class Main:
         self._job = None
         self.t_pause = 60000 # 60 secondes 
         self.n_passe = 0
-        # initialize self.t_elapsed to 0 seconds
+        # durée de la dernière passe (initialisée à 0 s)
         self.t_elapsed = datetime.now() - datetime.now() 
 
         # variables de dimensions ecran
@@ -293,7 +327,7 @@ class Main:
         self.win_height_th = screen_height
 
 
-        # reduire de pc_red la taille utilisée par l'application
+        # taille de la fenêtre « restaurée » : 90 % de l'écran
         win_reduction_factor = 0.9
         self.win_width =  int(self.win_width_th * win_reduction_factor)
         self.win_height = int(self.win_height_th * win_reduction_factor)
@@ -302,7 +336,7 @@ class Main:
         self.win_pos_y = (self.win_height_th - self.win_height) / 20
         print("win size :" , self.win_width, "x", self.win_height)
         
-        # main windows
+        # fenêtre principale
         self.tk_root = tk_root
         self.tk_root.geometry("%dx%d+%d+%d" % (self.win_width, self.win_height, self.win_pos_x, self.win_pos_y))
         # v1.1 : ouvrir la fenêtre maximisée (taille de l'écran moins la barre des tâches) ;
@@ -311,14 +345,14 @@ class Main:
         self.tk_root.configure(background='grey95')
         
         
-        self.ip_db_server = Mysql.config()["host"]
+        self.ip_db_server = Mysql.config()["host"]   # serveur de la base : logger_config.ini
         self.mysql_logger = Mysql(self.ip_db_server)
 
-        # initialisations
+        # période affichée au lancement : 2 jours
         self.NBRE_DAYS_ON_GRAPH = 48/24
         self.nbre_hours_on_graph = self.NBRE_DAYS_ON_GRAPH * 24
         
-        # etendue de l'axe du temps (x)
+        # entrée cochée dans le menu X-axis (valeur du radiobutton)
         self.nbre_days_on_display = IntVar(self.tk_root)
         if self.NBRE_DAYS_ON_GRAPH == 0.25: self.nbre_days_on_display.set(0)
         elif self.NBRE_DAYS_ON_GRAPH == 0.5: self.nbre_days_on_display.set(1)
@@ -334,7 +368,7 @@ class Main:
 
         self.TRACE_WIDTH = 2
 
-        # variable de commande pour l'affichage des différentes traces
+        # variables des cases à cocher du menu Curves (1 = courbe affichée)
         # afficheurs
         self.display_trace_salon = IntVar(self.tk_root)
         self.display_trace_bureau = IntVar(self.tk_root)
@@ -346,7 +380,7 @@ class Main:
         self.display_trace_to_pac = IntVar(self.tk_root)
         self.display_trace_pac_ft = IntVar(self.tk_root)
         
-        #Home
+        # Home
         self.display_trace_on_bypass = IntVar(self.tk_root)
         self.display_trace_from_home = IntVar(self.tk_root)
         self.display_trace_from_home_rez = IntVar(self.tk_root)
@@ -373,11 +407,8 @@ class Main:
         self.display_valeur_y = IntVar(self.tk_root)
         self.display_valeur_nom = IntVar(self.tk_root)   # étiquette : nom de la courbe sous le curseur
         
-        # choix de la source pour la database
-        self.selected_ip = StringVar(self.tk_root)
-        self.selected_ip.set(self.ip_db_server)
 
-        # initialisation des variables
+        # valeurs par défaut des courbes affichées au lancement
         # afficheurs
         self.display_trace_salon.set(True)
         self.display_trace_bureau.set(True)
@@ -389,7 +420,7 @@ class Main:
         self.display_trace_to_pac.set(False)
         self.display_trace_pac_ft.set(False)
         
-        #Home
+        # Home
         self.display_trace_on_bypass.set(False)
         self.display_trace_from_home.set(False)
         self.display_trace_from_home_rez.set(False)
@@ -424,12 +455,11 @@ class Main:
         self.display_valeur_nom.set(True)
         self.mouse_info = None # pour placer le texte sur le curseur de la sourtis
         
-        # memoire de l'ancienne position de la souris
+        # dernière position de la souris
         self.mouse_x = 0
         self.mouse_y = 0
         
-        # axe des x curseurs et zoom 
-        # création des curseurs dot line sur l'ecran
+        # défilement avec la souris (clic à gauche / à droite du graphique)
         self.mouse_events_x = [] # liste des dot lines utiles pendant la création
         self.mouse_cursors_x = [] # liste des dot lines verticales placées
         self.mouse_pos_cursors_x = [] # liste de la position des dot lines verticales
@@ -437,22 +467,22 @@ class Main:
         self.mouse_scroll_left = False
         self.mouse_scroll_right = False
         
-        #variables pour les différents zooms
-        self.zoom_active = False # scale xy amnuel ou automatique
+        # variables pour les zooms et les curseurs
+        self.zoom_active = False # zoom en temps actif (le suivi des nouvelles mesures est suspendu)
         self.zoom_y_active = False   # échelle y fixée par un zoom (sinon automatique)
         self.zoom_t_end = None       # fin de l'axe des temps pendant un zoom x
         self.cursor_times = []       # curseurs verticaux (timestamps), v0.19
         self.drag_start = None       # début du rectangle de zoom (bouton gauche)
         self.right_mode = None       # 'new' pendant le placement d'un curseur (bouton droit)
         
-        # variables pour les coordonnées de la zone
+        # anciennes variables de sélection de zone (avant v0.19)
         self.select_area_x1 = 0
         self.select_area_x2 = 0
         self.select_area_y1 = 0
         self.select_area_y2 = 0
         # utilisé pendant la sélection de la zone
         self.added_rectangle = []
-        # index des datas a afficher en cas de zoom x
+        # données affichées : mesures dont l'id est entre id_first_displayed_record et id_last_displayed_record
         self.data_for_graph = []
         self.id_first_displayed_record = 0
         self.id_last_displayed_record = 0
@@ -486,6 +516,7 @@ class Main:
         # polices "vivantes" : changer leur taille met à jour tous les textes qui les utilisent
         self.font_bases = []
         def scaled_font(base_size):
+            """Police Helvetica dont la taille suit l'échelle de la fenêtre."""
             f = tkfont.Font(self.tk_root, family="Helvetica", size=max(8, int(base_size * self.scale)))
             self.font_bases.append((f, base_size))
             return f
@@ -519,7 +550,7 @@ class Main:
         self.COLOR_IN_BOILER = self.color_from_rgb((196, 42, 237))
         self.COLOR_FROM_BOILER = self.color_from_rgb((174, 175, 150))
         self.COLOR_FT_BOILER = self.color_from_rgb((63, 54, 80))
-        # states
+        # états PAC et chaudière on/off
         self.COLOR_PUMP_BOILER = self.color_from_rgb((35, 221, 253))#191, 170, 138))
         self.COLOR_PUMP_HOME = self.color_from_rgb((158, 153, 182))#168, 186, 213))
         self.COLOR_PAC_ON_OFF = self.color_from_rgb((255, 0, 0))
@@ -699,13 +730,13 @@ class Main:
         self.cnv.bind("<Configure>", self.on_canvas_resize)
         self.tk_root.bind("<Configure>", self.on_root_resize)
 
-        # create the menus
+        # création des menus
         menubar = Menu(self.tk_root)
         filemenu = Menu(menubar, font = self.FONT_MENU, tearoff=0)
         filemenu.add_command(label="Exit", font = self.FONT_MENU, command=self.on_exit)
         menubar.add_cascade(label="File", font = self.FONT_MENU, menu=filemenu)
         
-        # menu time
+        # menu X-axis : durée affichée
         timemenu = Menu(menubar, tearoff=0)
         timemenu.add_radiobutton(label="6 hours", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 0, command = lambda: self.change_days_on_display(0.25))
         timemenu.add_radiobutton(label="12 hours", font = self.FONT_MENU, variable = self.nbre_days_on_display, value = 1, command = lambda: self.change_days_on_display(0.5))
@@ -754,7 +785,7 @@ class Main:
         curvesmenu.add_checkbutton(label="Boiler from-to", font = self.FONT_MENU, variable = self.display_trace_boiler_ft, command = self.change_curves_on_display)
         curvesmenu.add_command(label="Boiler toggle", font = self.FONT_MENU, command = lambda: self.select_trace_on_display("boiler"))
         curvesmenu.add_separator()
-        # states
+        # états PAC et chaudière on/off
         curvesmenu.add_checkbutton(label="Pump boiler", font = self.FONT_MENU, variable = self.display_trace_pump_boiler, command = self.change_curves_on_display)
         curvesmenu.add_checkbutton(label="Pump home", font = self.FONT_MENU, variable = self.display_trace_pump_home, command = self.change_curves_on_display)
         curvesmenu.add_checkbutton(label="Boiler on-off", font = self.FONT_MENU, variable = self.display_trace_boiler_on, command = self.change_curves_on_display)
@@ -780,14 +811,6 @@ class Main:
         self.mesuremenu.add_command(label="No cursors", font = self.FONT_MENU, command=self.remove_cursors)
         menubar.add_cascade(label="Mesures", font = self.FONT_MENU, menu=self.mesuremenu)
         
-        # menu database
-        databasemenu = Menu(menubar, tearoff=0)
-#         databasemenu.add_radiobutton(label="192.168.1.108", font = self.FONT_MENU, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.108"))
-        databasemenu.add_radiobutton(label="192.168.1.109", font = self.FONT_MENU, variable = self.selected_ip,  command=lambda: self.select_database_ip("192.168.1.109"))
-        databasemenu.add_radiobutton(label="192.168.1.110", font = self.FONT_MENU, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.110"))
-        databasemenu.add_radiobutton(label="192.168.1.143", font = self.FONT_MENU, variable = self.selected_ip, command=lambda: self.select_database_ip("192.168.1.143"))
-        menubar.add_cascade(label="Data sce", font = self.FONT_MENU, menu=databasemenu)
-        
         # menu capteurs
         sensormenu = Menu(menubar, tearoff=0)
         sensormenu.add_command(label="DS18B20...", font = self.FONT_MENU, command=self.show_sensors)
@@ -799,7 +822,7 @@ class Main:
         helpmenu.add_command(label="About...", font = self.FONT_MENU, command=self.about)
         menubar.add_cascade(label="Help", font = self.FONT_MENU, menu=helpmenu)
 
-        # on crée le menu
+        # installer la barre de menus
         self.tk_root.config(menu=menubar)
         print("Initializations completed")
 
@@ -826,24 +849,25 @@ class Main:
         self.cnv_w, self.cnv_h = max(self.cnv.winfo_width(), 200), max(self.cnv.winfo_height(), 150)
         self.update_plot_geometry()
 
-        # read the database for data's for graph
+        # lire les mesures dans la base et dessiner le graphique
         self.refresh_data_and_display(self.NBRE_DAYS_ON_GRAPH)
 
-    # read the new data's and reresh the display
     def refresh_data_and_display(self, nbre_days):
 
-        # interrompre les répétitions        
+        # interrompre le rafraîchissement programmé
+        """Relit les mesures dans la base pour nbre_days jours (ou toute la base en mode All data)
+        et redessine le graphique. Annule les zooms ; les curseurs sont gardés.
+        """
         self.kill_repetition_job()
         # recharger toute la période annule les zooms
         self.zoom_active = False
         self.zoom_y_active = False
         self.zoom_t_end = None
         
-        # efface le graphique et affiche working pendant le travail
+        # effacer le graphique et afficher « loading data » pendant la lecture
         self.cnv.delete("all")
         self.cnv.grid(row = 3, column = 0, columnspan = 64, sticky = "nsew")
         self.cnv.create_text(int(self.cnv_w/2), int(self.cnv_h/2), font = self.FONT_TEXT, fill = self.FG_COLOR_WAIT, text = "... loading data ...")
-#         self.cnv.update()
         self.cnv.update_idletasks()
         
         # v0.24 : toute la période de la db, réduite à environ 1 point par pixel
@@ -869,12 +893,11 @@ class Main:
 
         self.NBRE_DAYS_ON_GRAPH = nbre_days
         self.nbre_hours_on_graph = self.NBRE_DAYS_ON_GRAPH * 24
-#         print(self.NBRE_DAYS_ON_GRAPH, self.nbre_hours_on_graph)
         
-################### modif du 10.08.2020 ############################
-# rempace le test dans la procédure get_temp_for_graph()
+        # v0.13 (10.08.2020) : si la base commence après la date de début voulue, on part du 1er enregistrement
+        # (remarque : le 1er enregistrement est cherché par id, voir get_first_mesured_temperature)
 
-        time_last_mesure = self.mysql_logger.get_last_mesured_temperature()[0]  # pour test on prend la dernière valeur de la base de données
+        time_last_mesure = self.mysql_logger.get_last_mesured_temperature()[0]  # date de la dernière mesure de la base
         time_last_mesure_str = "".join([str(time_last_mesure.year),"-",str(time_last_mesure.month),"-", str(time_last_mesure.day)," ",
                              str(time_last_mesure.hour),":",str(time_last_mesure.minute),":",str(time_last_mesure.second)]) 
         time_end_mesure = datetime.strptime(time_last_mesure_str, '%Y-%m-%d %H:%M:%S')
@@ -900,16 +923,14 @@ class Main:
             self.NBRE_DAYS_ON_GRAPH = delta_days
             self.nbre_hours_on_graph = self.NBRE_DAYS_ON_GRAPH * 24
             
-#             print(self.NBRE_DAYS_ON_GRAPH, self.nbre_hours_on_graph)
-#######################################################################
             
-        # read the database for data's for graph
+        # lire les mesures dans la base et dessiner le graphique
         t_start = datetime.now()
         t_mes_start = datetime.now()
-        self.data_from_db = self.mysql_logger.get_temp_for_graph(self.nbre_hours_on_graph) # nbre_hours_on_graph
+        self.data_from_db = self.mysql_logger.get_temp_for_graph(self.nbre_hours_on_graph)
         self.data_from_db = list(self.data_from_db)
         
-        # initialize the last id in the graph_data
+        # premier et dernier id chargés et affichés
         self.id_first_displayed_record = self.data_from_db[0][20]
         self.id_last_displayed_record = self.data_from_db[-1][20]
         
@@ -925,9 +946,10 @@ class Main:
         self.refresh_display()
         
 
-    # Rafraichissement des valeurs toutes les minutes (l'intevalle peut être égal ou supérieur à celui entre deux acquisitions)
     def refresh_display(self):
-        """v0.26 : annule d'abord le rafraîchissement déjà programmé (un seul à la fois), et reprogramme
+        """Rafraîchit l'affichage puis se reprogramme toutes les t_pause ms (60 s).
+
+        v0.26 : annule d'abord le rafraîchissement déjà programmé (un seul à la fois), et reprogramme
         le suivant même si une erreur survient pendant la passe."""
         self.kill_repetition_job()
         t_pause = self.t_pause
@@ -939,16 +961,19 @@ class Main:
         self._job = self.tk_root.after(t_pause, self.refresh_display)
 
     def _refresh_display_pass(self):
-        
+        """Une passe de rafraîchissement : prépare data_for_graph, met à jour les afficheurs,
+        dessine axes, courbes et curseurs, puis ajoute les nouvelles mesures de la base
+        (sauf pendant un zoom et en mode All data). Renvoie la pause (ms) avant la passe suivante.
+        """
         n_row = 0
         t_start = datetime.now() # par défault le graphique se termine à l'instant présent
         t_mes_start = datetime.now()
         
         # affichage des passes
         self.n_passe += 1
-        self.tk_root.title("".join(["Monitor passe ", str(self.n_passe)])) #, " t=", "{0:.2f}".format(self.t_elapsed.total_seconds()), "[s])"])) 
+        self.tk_root.title("".join(["Monitor passe ", str(self.n_passe)]))
         
-        # initialisation des variables internes
+        # données à afficher (filtrées par id)
         self.data_for_graph = []
         # créer la list data_for_graph -> parcourir tous les data's de data_from_db
         for row in self.data_from_db:
@@ -960,7 +985,7 @@ class Main:
         # dates des mesures (secondes), pour retrouver vite la courbe sous la souris
         self.graph_times = [row[19].timestamp() for row in self.data_for_graph]
         
-        # Calcul % PAC ON
+        # % du temps où la PAC est en marche sur la période affichée
         count_on = 0
         count_tot = 0
         for p in self.data_for_graph:
@@ -1009,7 +1034,7 @@ class Main:
             datetime_end_plot = self.data_for_graph[-1][19].replace(microsecond=0)
         datetime_obj_start_plot = datetime_end_plot - timedelta(hours=self.nbre_hours_on_graph)
 
-        # initialize canvas
+        # effacer le canvas
         self.cnv.delete("all")
         self.cnv.grid(row = 3, column = 0, columnspan = 64, sticky = "nsew")
         self.cnv.configure(cursor = "tcross black")
@@ -1018,7 +1043,6 @@ class Main:
         self.cnv.bind("<ButtonPress-1>", self.on_left_press)
         self.cnv.bind("<B1-Motion>", self.on_left_drag)
         self.cnv.bind("<ButtonRelease-1>", self.on_left_release)
-        # bouton droit : curseurs verticaux
         self.cnv.bind("<ButtonPress-3>", self.on_right_press)
         self.cnv.bind("<B3-Motion>", self.on_right_drag)
         self.cnv.bind("<ButtonRelease-3>", self.on_right_release)
@@ -1027,14 +1051,14 @@ class Main:
         # mouvement de la souris pour afficher les valeurs sur le curseur de la souris
         self.cnv.bind("<Motion>", self.on_mouse_move)
         
-        # create the y axis
+        # axe des y
         self.cnv.create_line(self.X_MIN, self.Y_MIN, self.X_MIN, self.Y_MAX - self.V_PADX / 2, arrow = tk.LAST) 
         self.cnv.create_text(self.X_MIN / 2, self.Y_MAX / 3, font = self.FONT_LABEL, text = "°C")
 
-        # get the correlation between pixels and celsius
+        # pixels par °C
         y_val_to_pix = (self.Y_MAX - self.Y_MIN) / (self.echelle_y_max - self.echelle_y_min)
 
-        # PAC label only if PAC or boiler is displayed
+        # étiquettes PAC / Boiler / Home seulement si un état ou une pompe est affiché
         if self.display_trace_pump_boiler.get() or self.display_trace_pump_home.get() or self.display_trace_boiler_on.get() or self.display_trace_pac_on.get():
             
             y_sur_axe =  y_val_to_pix * self.graduation_step / 3 * 0.25  + self.Y_MIN 
@@ -1049,7 +1073,7 @@ class Main:
         else:
             min_y_label = 0
         
-        # temperature labels on the y axe
+        # graduations et grille de l'axe des températures
         y_pos = self.echelle_y_min + min_y_label
         while y_pos <= self.echelle_y_max:
             y_sur_axe =  y_val_to_pix * (y_pos - self.echelle_y_min) + self.Y_MIN
@@ -1057,57 +1081,57 @@ class Main:
             self.cnv.create_line(self.X_MIN, y_sur_axe, self.X_MAX, y_sur_axe, dash = (2,2), fill = self.GRID_COLOR)
             y_pos += self.graduation_step
 
-        # draw the x axis, grid and labels
+        # axe des x, grille et étiquettes
         self.cnv.create_line(self.X_MIN, self.Y_MIN, self.X_MAX + self.V_PADX / 2, self.Y_MIN, arrow = tk.LAST) # axe des abcisses
         
-        # labels and grid for x axis
-        # allways 12 mark on this axis
+        # toujours 12 graduations sur l'axe des temps
         tic_space = self.nbre_hours_on_graph / 12
-        # get the correlation between pixels and hours 
+        # pixels par heure
         x_val_to_pix = (self.X_MAX - self.X_MIN) / self.nbre_hours_on_graph
         
-        # draw the x_axis
+        # graduations de l'axe des temps
         h_count = 0 
         while h_count <= self.nbre_hours_on_graph:
-            # draw the grid
+            # ligne de grille
             x_pos = h_count * x_val_to_pix + self.X_MIN
             if h_count > 0:
                 self.cnv.create_line(x_pos, self.Y_MIN, x_pos, self.Y_MAX, dash = (2,2), fill = self.GRID_COLOR)
-            # draw the labels
+            # étiquettes : heure et date
             tic_date = datetime_obj_start_plot + timedelta(hours = h_count)
-            # time
+            # heure
             hm_graph_txt = ":".join([str(tic_date.hour).zfill(2), str(tic_date.minute).zfill(2)])
             self.cnv.create_text(x_pos, self.Y_MIN + 0.66 * self.V_PADY, font = self.FONT_LABEL, text = str(hm_graph_txt))
             # date
             dm_graph_txt = ".".join([str(tic_date.day).zfill(2), str(tic_date.month).zfill(2), str(tic_date.year)[2:]])
             self.cnv.create_text(x_pos, self.Y_MIN + 0.33 * self.V_PADY, font = self.FONT_LABEL, text = str(dm_graph_txt))
-            # increment = tic_space
+            # graduation suivante
             h_count += tic_space
 
-        # draw the graph : correspondance temps -> pixels
+        # courbes : correspondance temps -> pixels
         t_axis_start = datetime_obj_start_plot.timestamp()
         t_axis_span = self.nbre_hours_on_graph * 3600
         x_time_to_pix = (self.X_MAX - self.X_MIN) / t_axis_span
         def x_of(ts):
+            """Date (datetime) -> position x (pixels)."""
             return self.X_MIN + (ts.timestamp() - t_axis_start) * x_time_to_pix
         # au-delà de cet écart entre deux points (secondes), on ne relie pas les courbes (trou dans les données)
         gap_max = max(15 * 60, 3 / x_time_to_pix)
         self.gap_max = gap_max   # aussi utilisé pour reconnaître la courbe sous la souris
         old_t = 0
 
-        # x scale min and max for the graph (utilisés par les curseurs et le zoom souris)
+        # limites de l'axe des temps en secondes (utilisées par les curseurs et le zoom souris)
         self.echelle_x_min = t_axis_start
         self.echelle_x_max = t_axis_start + t_axis_span
         
-        # initialize the old_values to 0
+        # coordonnées du point précédent de chaque courbe
         old_y_salon, old_y_bureau, old_y_ext, old_y_from_pac, old_y_to_pac, old_y_from_accu, old_y_to_home, old_y_to_boiler, old_y_home_ft, \
                  old_y_from_bypass, old_y_boiler_ft, old_y_pac_ft, old_y_from_home, old_y_from_boiler = [0.0 for _ in range(14)]
         old_x, old_x,  old_y_onoff = [0.0 for _ in range(3)]
         
         y = 0
-        # draw the curves
+        # dessiner les courbes segment par segment
         for i, mes in enumerate(self.data_for_graph):
-            # but not for the first pass because old value are not correct
+            # pas de segment pour le 1er point : il n'y a pas encore de point précédent
             if i > 0: 
                 x = x_of(mes[19])
                 if (x - old_x) > 1:
@@ -1224,7 +1248,7 @@ class Main:
                         self.cnv.create_line(old_x, old_y_boiler_ft, x, y + self.TRACE_WIDTH, width=self.TRACE_WIDTH, fill=self.COLOR_FT_BOILER)
                         old_y_boiler_ft = y
                         
-                    # pumps
+                    # pompes
                     # épaisseur du trait = pixels / minutes et un peu plus
                     pump_line_width = (self.X_MAX - self.X_MIN) / self.nbre_hours_on_graph / 60 * 1.2
                     if self.display_trace_pump_boiler.get() and mes[15] != -1:
@@ -1237,9 +1261,9 @@ class Main:
                         y = self.Y_MIN + - self.pixels_heigt_for_states * s_pump_home #self.graduation_step * y_val_to_pix * s_pump_home * 0.5
                         self.cnv.create_line(x, self.Y_MIN, x, y, width=pump_line_width, fill=self.COLOR_PUMP_HOME)
                     
-                    # redraw x-axis
+                    # redessiner l'axe des x par-dessus les pompes
                     self.cnv.create_line(self.X_MIN, self.Y_MIN, self.X_MAX + self.V_PADX / 2, self.Y_MIN, arrow = tk.LAST) # axe des abcisses
-                    # states     
+                    # états PAC et chaudière on/off
                     if self.display_trace_pac_on.get() and mes[17] != -1:
                         s_pac_onoff = mes[17]
                         if s_pac_onoff == 1:
@@ -1334,7 +1358,7 @@ class Main:
                     t_boiler_ft = mes[11] - mes[9]
                     old_y_boiler_ft = y_val_to_pix * (t_boiler_ft - self.echelle_y_min) + self.Y_MIN
                 
-                # states 
+                # états PAC et chaudière on/off
                 if self.display_trace_pump_boiler.get() and mes[15] != -1:
                     s_pump_boiler = mes[15]
                     old_y_pump_boiler = self.Y_MIN - self.pixels_heigt_for_states * s_pump_boiler #self.graduation_step * y_val_to_pix * s_pump_boiler * 0.5
@@ -1351,18 +1375,17 @@ class Main:
         self.t_elapsed = datetime.now() - t_start
         t_elapsed = int(self.t_elapsed.total_seconds() * 1000)
         t_pause = max(1000, self.t_pause - t_elapsed)
-#         print(datetime.now(), "t_pause", t_pause)
         
         if self.debug:
             print("Drawn graphics", "{0:.3f}".format((datetime.now() - t_mes_start).total_seconds()),"s")
             t_mes_start = datetime.now()
         
-        # read the database for data's to append to the graph
-        # but stop the changes in the daabase while zoom is active
+        # lire les nouvelles mesures dans la base et les ajouter au graphique,
+        # mais pas pendant un zoom
         # (pas en mode All data : les points sont des moyennes, leurs id ne sont pas ceux de tlog)
         if not self.zoom_active and not self.all_data_mode:
             
-            # read the new(s) record(s) in the database
+            # nouvelles mesures (id > dernier id chargé)
             self.read_data = self.mysql_logger.get_temp_to_complete_graph(self.id_last_fromdb_record) # id's bigger than self.id_last_fromdb_record
             if self.read_data is None:
                 # v0.26 : base inaccessible -> on garde l'affichage, nouvel essai à la passe suivante
@@ -1371,11 +1394,11 @@ class Main:
             n_row = len(self.read_data)
 
             if n_row:
-                # remove the old(s) record(s) in the data_from_db list, then append the new one(s)
+                # retirer autant d'anciennes mesures que de nouvelles, puis ajouter les nouvelles
                 del self.data_from_db[:n_row]
                 self.data_from_db.extend(self.read_data)
 
-                # adapt the id of the last records
+                # mettre à jour le dernier id chargé et affiché
                 self.id_last_fromdb_record = self.data_from_db[-1][20]
                 self.id_last_displayed_record = self.id_last_fromdb_record
             
@@ -1388,23 +1411,24 @@ class Main:
 
     def set_x_scale_change(self):
         
-        # open a window
+        # fenêtre de saisie
+        """Menu Mesures > Zoom x : fenêtre de saisie des dates de début et de fin de l'axe des temps."""
         ask_window = tk.Toplevel(self.tk_root)
         ask_window.geometry("+%d+%d" % (self.win_width/2, self.win_height/2))
         ask_window.title("x_axis")
         
-        # initialize the default values
+        # valeurs proposées : limites actuelles de l'axe
         x_min_date = datetime.fromtimestamp(self.echelle_x_min).strftime('%Y-%m-%d %H:%M:%S')
         x_max_date = datetime.fromtimestamp(self.echelle_x_max).strftime('%Y-%m-%d %H:%M:%S')
         get_x_min = StringVar(ask_window, value = x_min_date)
         get_x_max = StringVar(ask_window, value = x_max_date)
         
-        # configure the fileds
+        # champs de saisie
         tk.Label(ask_window, text="x min").grid(row = 0, column = 0)
         tk.Entry(ask_window, textvariable = get_x_min).grid(row = 0, column = 1)
         tk.Label(ask_window, text="x max").grid(row = 1, column = 0)
         tk.Entry(ask_window, textvariable = get_x_max).grid(row = 1, column = 1)
-        # configure the buttons
+        # boutons
         tk.Button(ask_window, text='cancel', command = lambda: self.apply_x_scale_change(" cancel ", ask_window, \
                                              get_x_min.get(), get_x_max.get())).grid(row = 3, sticky = tk.W)
         tk.Button(ask_window, text='Default', command = lambda: self.apply_x_scale_change("default", ask_window, \
@@ -1412,58 +1436,55 @@ class Main:
         tk.Button(ask_window, text='OK', default = "active",  command = lambda: self.apply_x_scale_change("ok", ask_window, \
                                              get_x_min.get(), get_x_max.get())).grid(row = 3, column = 0, columnspan = 2, sticky = tk.E)
 
-        # show the window and start event trapper
+        # afficher la fenêtre
         ask_window.focus_set()
         ask_window.mainloop()
 
-    # apply the x zoom
-    def apply_x_scale_change(self, v_choice, ask_window, get_x_min, get_x_max): #, get_graduation_step):
-        
+    def apply_x_scale_change(self, v_choice, ask_window, get_x_min, get_x_max):
+        """Applique le choix de la fenêtre Zoom x : « ok » = zoom sur la période saisie,
+        « default » = retour à la période du menu X-axis, autre = annuler.
+        """
         ask_window.destroy()
-        # convert the date in the appropriate format
+        # convertir les dates saisies
         time_begin_mesure = datetime.strptime(get_x_min, '%Y-%m-%d %H:%M:%S')
         time_end_mesure = datetime.strptime(get_x_max, '%Y-%m-%d %H:%M:%S')
         self.nbre_hours_on_graph = abs(time_end_mesure - time_begin_mesure).total_seconds() / 3600
         
-###################################################
-#         pdb.set_trace()
-###################################################
 
-        # set the default value for the zoom
+        # pas de zoom tant que la saisie n'est pas validée
         self.zoom_active = False
-        # set the default value for the zoom's menu entry
         
-        # ok button pressed
+        # bouton OK
         if v_choice == "ok":
-            # do not accept x_min > x_max
+            # refuser x min > x max
             if get_x_min > get_x_max:
                 msg = "la valeur de x min doit être plus petite que x max"
                 messagebox.showwarning("Erreur", msg)
             elif not self.zoom_on_time(time_begin_mesure, time_end_mesure):
                 messagebox.showwarning("Erreur", "Aucune mesure dans cette plage de temps")
             else:
-                # set the zoom indicator
+                # zoom actif
                 self.zoom_active = True
                 self.n_passe -= 1
-                # to disable the zooms menus
+                # redessiner
                 self.refresh_display()
                 
         elif v_choice == "default":
             self.refresh_data_and_display(self.NBRE_DAYS_ON_GRAPH)
             self.remove_cursors()
 
-    # define the y axis zoom
     def set_y_scale_change(self):
         
-        # create the window
+        # fenêtre de saisie
+        """Menu Mesures > Zoom y : fenêtre de saisie de y min, y max et de la graduation."""
         ask_window = tk.Toplevel(self.tk_root)
         ask_window.geometry("+%d+%d" % (self.win_width/2, self.win_height/2))
         ask_window.title("y_axis")
-        # initilize the default values
+        # valeurs proposées : échelle actuelle
         get_y_min = DoubleVar(ask_window, value = "{0:.2f}".format(self.echelle_y_min))
         get_y_max = DoubleVar(ask_window, value = "{0:.2f}".format(self.echelle_y_max))
         get_graduation_step = DoubleVar(ask_window, value = self.graduation_step)
-        # configure the fields
+        # champs de saisie
         # y_min
         tk.Label(ask_window, text="y min").grid(row = 0, column = 0)
         tk.Entry(ask_window, textvariable = get_y_min).grid(row = 0, column = 1)
@@ -1474,7 +1495,7 @@ class Main:
         tk.Label(ask_window, text="y unite").grid(row = 2, column = 0)
         tk.Entry(ask_window, textvariable = get_graduation_step).grid(row = 2, column = 1)#.selection_range(0, END)
         
-        # configure the buttons
+        # boutons
         tk.Button(ask_window, text='cancel', command = lambda: self.apply_y_scale_change("cancel", ask_window, \
                                              get_y_min.get(), get_y_max.get(), get_graduation_step.get())) \
                                             .grid(row = 3)
@@ -1486,23 +1507,17 @@ class Main:
                                              .grid(row = 3, column = 0, columnspan = 2, sticky = tk.E)
         ask_window.bind('<Return>', lambda x: self.apply_y_scale_change("ok", ask_window, \
                                              get_y_min.get(), get_y_max.get(), get_graduation_step.get()))
-        # shoe the formular
+        # afficher la fenêtre
         ask_window.focus_set()
         ask_window.mainloop()
 
-    def select_database_ip(self, ip_adress):
-        
-        self.ip_db_server = ip_adress
-        self.mysql_logger = Mysql(self.ip_db_server)
-        self.refresh_data_and_display(self.NBRE_DAYS_ON_GRAPH)        
-
-    # fonction appelée par le menu 'curvesmenu' et par la fonction 'select_trace_on_display'
     def change_curves_on_display(self):
 
         # tuer la tache en cours
+        """Menu Curves (cases à cocher) : redessine le graphique avec les courbes choisies."""
         self.kill_repetition_job()
         
-        # efface le graphique et affiche working pendant le travail
+        # effacer le graphique et afficher « loading data » pendant la lecture
         self.cnv.delete("all")
         self.cnv.create_text(int(self.cnv_w/2), int(self.cnv_h/2), font = self.FONT_TEXT, fill = self.FG_COLOR_WAIT, text = "... loading data ...")
         self.cnv.update()
@@ -1511,10 +1526,10 @@ class Main:
         # mettre à jour l'affichage
         self.refresh_display()
 
-    # fonction appelée par le menu 'timemenu'
     def change_days_on_display(self, nbre_days):
         
         # tuer la tache en cours
+        """Menu X-axis : affiche les nbre_days derniers jours (quitte le mode All data)."""
         self.kill_repetition_job()
         self.all_data_mode = False
         
@@ -1524,17 +1539,18 @@ class Main:
         # mettre à jour l'affichage
         self.refresh_data_and_display(nbre_days)
 
-    # v0.24 : fonction appelée par le menu 'timemenu' -> All data
     def show_all_data(self):
+        """Menu X-axis > All data : toute la période de la base, moyennée à environ 1 point par pixel."""
         self.kill_repetition_job()
         self.all_data_mode = True
         self.n_passe -= 1
         self.refresh_data_and_display(self.NBRE_DAYS_ON_GRAPH)
 
 
-    # affiche les curves sélectionnées par le menu 'curvesmenu'
     def select_trace_on_display(self, who):
-        
+        """Menu Curves, commandes de groupe : who = 'temp', 'pac', 'home', 'boiler', 'states'
+        (inverse l'affichage du groupe), 'all' (tout afficher) ou 'zero' (tout masquer).
+        """
         if who == "temp": 
             self.display_trace_salon.set(not self.display_trace_salon.get())
             self.display_trace_bureau.set(not self.display_trace_bureau.get())
@@ -1616,23 +1632,23 @@ class Main:
         self.change_curves_on_display()
 
 
-    # apply the y zoom
     def apply_y_scale_change(self, v_choice, ask_window, get_y_min, get_y_max, get_graduation_step):
         
-        # close the window
+        # fermer la fenêtre
+        """Applique le choix de la fenêtre Zoom y : « ok » = échelle saisie, « default » = échelle automatique."""
         ask_window.destroy()
         self.zoom_active = False
         self.zoom_y_active = False
         
-        # ok 
+        # bouton OK
         if v_choice == "ok":
-            # verify the limits
+            # vérifier les limites
             if get_y_min > get_y_max:
-                # the limits are not ok so cancel the changes
+                # limites incorrectes : rien n'est changé
                 msg = "la valeur de y min doit être plus petite que y max"
                 messagebox.showwarning("Erreur", msg)
             else:
-                # the limits are ok so apply the zoom
+                # limites correctes : appliquer le zoom en température
                 self.echelle_y_min = get_y_min
                 self.echelle_y_max = get_y_max
                 self.graduation_step = get_graduation_step
@@ -1642,12 +1658,13 @@ class Main:
                 self.refresh_display()
             
         elif v_choice == "default":
-            # reset the graduation to default
+            # graduation recalculée automatiquement
             self.graduation_step = self.get_y_graduation_step(self.echelle_y_min, self.echelle_y_max)
 
     def supress_all_zooms(self):
 
-        # reinitialize the params ans the datas and display graph (les curseurs sont gardés)
+        # relire les données et redessiner (les curseurs sont gardés)
+        """Supprime les zooms en temps et en température et relit les données (les curseurs sont gardés)."""
         self.zoom_active = False
         self.zoom_y_active = False
         self.zoom_t_end = None
@@ -1658,21 +1675,27 @@ class Main:
 
     # ---------- souris : zoom (bouton gauche) et curseurs verticaux (bouton droit) — v0.19 ----------
     def in_plot(self, event):
+        """True si l'événement souris est dans la zone du graphique."""
         return self.X_MIN <= event.x <= self.X_MAX and self.Y_MAX <= event.y <= self.Y_MIN
 
     def clamp_xy(self, x, y):
+        """Ramène (x, y) dans la zone du graphique."""
         return min(max(x, self.X_MIN), self.X_MAX), min(max(y, self.Y_MAX), self.Y_MIN)
 
     def x_to_time(self, x):
+        """Position x (pixels) -> date en secondes (timestamp)."""
         return (x - self.X_MIN) * (self.echelle_x_max - self.echelle_x_min) / (self.X_MAX - self.X_MIN) + self.echelle_x_min
 
     def time_to_x(self, t):
+        """Date en secondes (timestamp) -> position x (pixels)."""
         return (t - self.echelle_x_min) * (self.X_MAX - self.X_MIN) / (self.echelle_x_max - self.echelle_x_min) + self.X_MIN
 
     def y_to_celsius(self, y):
+        """Position y (pixels) -> température en °C."""
         return (y - self.Y_MIN) * (self.echelle_y_max - self.echelle_y_min) / (self.Y_MAX - self.Y_MIN) + self.echelle_y_min
 
     def celsius_to_y(self, c):
+        """Température en °C -> position y (pixels)."""
         return (c - self.echelle_y_min) * (self.Y_MAX - self.Y_MIN) / (self.echelle_y_max - self.echelle_y_min) + self.Y_MIN
 
     def nearest_record(self, t):
@@ -1687,6 +1710,7 @@ class Main:
 
     @staticmethod
     def format_duration(seconds):
+        """Durée en secondes -> texte court : « 2 j 5 h », « 3 h 05 » ou « 12 min »."""
         seconds = int(round(abs(seconds)))
         d, r = divmod(seconds, 86400)
         h, r = divmod(r, 3600)
@@ -1730,8 +1754,10 @@ class Main:
         self.zoom_t_end = time_end
         return True
 
-    # bouton gauche : rectangle de zoom
     def on_left_press(self, event):
+        """Bouton gauche enfoncé : début du rectangle de zoom dans le graphique ;
+        à gauche ou à droite du graphique : défilement d'une mesure.
+        """
         self.mouse_x, self.mouse_y = event.x, event.y
         if self.in_plot(event):
             self.drag_start = (event.x, event.y)
@@ -1755,6 +1781,7 @@ class Main:
             self.cnv.configure(cursor = "sb_right_arrow")
 
     def on_left_drag(self, event):
+        """Bouton gauche glissé : agrandit le rectangle de zoom et affiche la période sélectionnée."""
         if self.drag_start is None:
             return
         x0, y0 = self.drag_start
@@ -1770,6 +1797,9 @@ class Main:
             self.cnv.create_text((x0 + x) / 2, min(y0, y) - 10, text=txt, fill=self.RECTANGLE_COLOR, tags="zoom_info")
 
     def on_left_release(self, event):
+        """Bouton gauche relâché : zoom sur la période du rectangle (et en température si le rectangle
+        est assez haut). En mode All data, les mesures de la période sont relues dans la base.
+        """
         if self.drag_start is None:
             return
         x0, y0 = self.drag_start
@@ -1803,8 +1833,8 @@ class Main:
         self.n_passe -= 1
         self.refresh_display()
 
-    # bouton droit : curseurs verticaux
     def on_right_press(self, event):
+        """Bouton droit enfoncé : supprime le curseur vertical cliqué, sinon commence à en placer un."""
         self.right_mode = None
         if not self.in_plot(event):
             return
@@ -1820,6 +1850,7 @@ class Main:
                              dash=(2, 4), width=2, tags="cursor_tmp")
 
     def on_right_drag(self, event):
+        """Bouton droit glissé : déplace le curseur vertical en cours de placement."""
         if self.right_mode != "new":
             return
         x, _ = self.clamp_xy(event.x, event.y)
@@ -1827,6 +1858,7 @@ class Main:
         self.get_mouse_cursor_label(event)
 
     def on_right_release(self, event):
+        """Bouton droit relâché : place le curseur vertical sur la mesure la plus proche."""
         if self.right_mode != "new":
             return
         self.right_mode = None
@@ -1840,6 +1872,7 @@ class Main:
         self.draw_cursors()
 
     def on_middle_press(self, event):
+        """Bouton du milieu : supprime les curseurs et les zooms."""
         self.remove_cursors()
         self.supress_all_zooms()
 
@@ -1873,7 +1906,9 @@ class Main:
                     self.cnv.create_oval(x - 4, y - 4, x + 4, y + 4, fill=color, outline="black", tags="cursor")
 
     def on_mouse_move(self, event):
-        
+        """Souris déplacée : met à jour l'étiquette sous la souris et la forme du pointeur
+        (flèche de défilement hors du graphique).
+        """
         if abs(event.x - self.mouse_x) > 2:
             self.get_mouse_cursor_label(event)
         if event.x < self.X_MIN and (self.id_first_displayed_record > self.id_first_fromdb_record):
@@ -1883,7 +1918,7 @@ class Main:
             self.cnv.configure(cursor = "sb_right_arrow")
             self.mouse_scroll_right = True
         else:
-            self.cnv.configure(cursor = "tcross black")#"crosshair")
+            self.cnv.configure(cursor = "tcross black")
             self.mouse_scroll_left = False
             self.mouse_scroll_right = False
 
@@ -1912,6 +1947,7 @@ class Main:
 
     def on_root_resize(self, event):
         # Tk envoie aussi les <Configure> de tous les widgets enfants : ne garder que la fenêtre
+        """Fenêtre redimensionnée : ajuste la taille des polices et la géométrie du graphique."""
         if event.widget is not self.tk_root:
             return
         scale = min(event.width / self.max_width, event.height / self.max_height)
@@ -1923,6 +1959,7 @@ class Main:
             self.schedule_redraw()
 
     def on_canvas_resize(self, event):
+        """Canvas redimensionné : recalcule la géométrie du graphique et programme un nouveau dessin."""
         if (event.width, event.height) == (self.cnv_w, self.cnv_h):
             return
         self.cnv_w, self.cnv_h = event.width, event.height
@@ -1931,11 +1968,13 @@ class Main:
 
     def schedule_redraw(self):
         # attendre que l'utilisateur ait fini de redimensionner avant de redessiner
+        """Programme un nouveau dessin 250 ms après le dernier redimensionnement."""
         if self._resize_job is not None:
             self.tk_root.after_cancel(self._resize_job)
         self._resize_job = self.tk_root.after(250, self.redraw_after_resize)
 
     def redraw_after_resize(self):
+        """Redessine le graphique après un redimensionnement (pas pendant un zoom ou un placement de curseur)."""
         self._resize_job = None
         if not getattr(self, "data_from_db", None):
             return            # données pas encore chargées
@@ -1976,8 +2015,10 @@ class Main:
     def get_curves(self):
         """Courbes de température : (nom, affichée ?, fonction valeur(mes) ou None, couleur)."""
         def col(i):
+            """Valeur de la colonne i (None si -333 = pas de mesure)."""
             return lambda m: m[i] if m[i] != -333 else None
         def diff(a, b):
+            """Différence colonne a - colonne b (None si une des deux manque)."""
             return lambda m: m[a] - m[b] if m[a] != -333 and m[b] != -333 else None
         return [
             ("Salon", self.display_trace_salon, col(12), self.COLOR_SALON),
@@ -2025,6 +2066,7 @@ class Main:
         nearest = min(candidates, key=lambda m: abs(m[19].timestamp() - t_mouse))
         y_val_to_pix = (self.Y_MAX - self.Y_MIN) / (self.echelle_y_max - self.echelle_y_min)
         def to_y(v):
+            """Température en °C -> position y (pixels)."""
             return y_val_to_pix * (v - self.echelle_y_min) + self.Y_MIN
         best = None
         for name, shown, value, color in self.get_curves():
@@ -2052,7 +2094,9 @@ class Main:
         return best[1:]
 
     def get_mouse_cursor_label(self, event):
-                
+        """Affiche près de la souris la date, la température et, si la souris est sur une courbe,
+        le nom de la courbe et la valeur de la mesure.
+        """
         shift = 0
         color = "black"
         degres_celsius = (event.y - self.Y_MIN) * (self.echelle_y_max - self.echelle_y_min) / (self.Y_MAX - self.Y_MIN) + self.echelle_y_min
@@ -2077,11 +2121,14 @@ class Main:
         self.mouse_info = self.cnv.create_text(event.x + 8, event.y - shift, text = lbl_text, anchor='w', fill = color)
     
     def remove_cursors(self):
+        """Supprime tous les curseurs verticaux."""
         self.cursor_times.clear()
         self.cnv.delete("cursor")
         
     def get_y_graduation_step(self, sc_y_min, sc_y_max):
-        
+        """Pas de graduation de l'axe des températures pour environ 9 divisions
+        (entier si possible, sinon 0.5 ou 0.25).
+        """
         nbre_div = 9
         etendue_echelle = abs(sc_y_max - sc_y_min)
         division = etendue_echelle / nbre_div
@@ -2095,10 +2142,12 @@ class Main:
         return n
         
 
-    # calcul arrondi pour echelle y
     def get_minmax_echelle_y(self, graph_data):
 
-        # initialize  scale pour les ordonnées
+        # min et max des courbes affichées
+        """Échelle des températures arrondie à la graduation, d'après les courbes affichées.
+        Renvoie (y_min, y_max, graduation_step).
+        """
         y_max = -99999
         y_min = 99999
         
@@ -2200,7 +2249,6 @@ class Main:
         if y_max > 0:
             y_max_ret += graduation_step
         
-#         return -15, 35, 5
         return y_min_ret, y_max_ret, graduation_step
 
 
@@ -2211,7 +2259,7 @@ class Main:
 
 
     def about(self):
-        
+        """Menu Help > About : version, statut et auteur."""
         messagebox.showinfo \
             ("Monitor", "".join([ \
             "Version: ", self.VERSION_NO, " du ", self.VERSION_DATE, "\n", \
@@ -2221,7 +2269,7 @@ class Main:
             )
 
     def aide(self):
-        
+        """Menu Help > Help : utilisation de la souris sur le graphique."""
         messagebox.showinfo("Monitor - aide", "\n".join([
             "Souris sur le graphique :",
             "",
@@ -2237,6 +2285,7 @@ class Main:
             "Menu Sensors : liste des capteurs DS18B20 détectés et leur désignation."]))
         
     def versions(self):
+        """Non utilisée (réservée)."""
         pass
 
     W1_DIR = Path("/sys/bus/w1/devices")
@@ -2255,6 +2304,7 @@ class Main:
         ts, last = self.mysql_logger.get_last_values([f for f, _ in known.values()])
 
         def val_txt(field):
+            """Dernière valeur du champ, en texte (« — » si absente ou en erreur)."""
             v = last.get(field)
             return "—" if v is None or v <= self.ERR else f"{v:.1f} °C"
 
@@ -2284,6 +2334,7 @@ class Main:
         return rows, source
 
     def show_sensors(self):
+        """Menu Sensors > DS18B20... : fenêtre avec la liste des capteurs (bouton pour l'actualiser)."""
         win = tk.Toplevel(self.tk_root)
         win.title("Capteurs DS18B20")
         win.transient(self.tk_root)
@@ -2305,6 +2356,7 @@ class Main:
         tree.pack(fill="both", expand=True, padx=10)
 
         def fill():
+            """Remplit le tableau des capteurs."""
             tree.delete(*tree.get_children())
             rows, source = self.get_sensor_list()
             for r in rows:
@@ -2320,11 +2372,13 @@ class Main:
         fill()
 
     def kill_repetition_job(self):
+        """Annule le rafraîchissement programmé (tk.after), s'il y en a un."""
         if self._job is not None:
             self.tk_root.after_cancel(self._job)
             self._job = None
     
     def on_exit(self):
+        """Menu File > Exit : arrête le rafraîchissement et ferme la fenêtre."""
         self.kill_repetition_job()
         self.tk_root.destroy()
 
